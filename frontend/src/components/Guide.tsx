@@ -1,0 +1,401 @@
+import { useEffect, useState } from "react";
+
+export type GuideSection = "capturing" | "reading" | "exports" | "searching";
+
+const SECTIONS: { id: GuideSection; title: string }[] = [
+  { id: "capturing", title: "Capturing a good .har" },
+  { id: "reading", title: "Reading the tree" },
+  { id: "exports", title: "Exports" },
+  { id: "searching", title: "Searching" },
+];
+
+interface Props {
+  open: GuideSection | null;
+  onClose: () => void;
+}
+
+export default function Guide({ open, onClose }: Props) {
+  const [section, setSection] = useState<GuideSection>("capturing");
+
+  useEffect(() => {
+    if (open) setSection(open);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={(event) => event.stopPropagation()}>
+        <header className="modal-head">
+          <strong>Guide</strong>
+          <nav>
+            {SECTIONS.map((entry) => (
+              <button
+                key={entry.id}
+                className={`tab${section === entry.id ? " active" : ""}`}
+                onClick={() => setSection(entry.id)}
+              >
+                {entry.title}
+              </button>
+            ))}
+          </nav>
+          <button onClick={onClose} title="Close (Esc)">
+            ✕
+          </button>
+        </header>
+
+        <div className="modal-body">
+          {section === "capturing" && <Capturing />}
+          {section === "reading" && <Reading />}
+          {section === "exports" && <Exports />}
+          {section === "searching" && <Searching />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Capturing() {
+  return (
+    <article>
+      <p className="lede">
+        The analysis can only see what the export contains. A capture taken with a warm cache,
+        or one that loses half the flow to a new tab, produces a thin and misleading tree. Ten
+        minutes of care here is worth more than anything the tool does afterwards.
+      </p>
+
+      <h3>1. Start from nothing</h3>
+      <p>
+        Clear the cache <em>and</em> the cookies for the site first, so the capture contains the
+        real first-time flow rather than a session that was already authenticated. In Firefox:
+        History → Clear Recent History → tick <em>Cache</em> and <em>Cookies</em>.
+      </p>
+      <p>
+        A private window works too and is often quicker, since it starts with no cookies at all.
+        Just remember to open the inspector <em>inside</em> that window.
+      </p>
+
+      <h3>2. Open the inspector before you start</h3>
+      <p>
+        Press <kbd>F12</kbd> and go to the <strong>Network</strong> tab. Requests made before you
+        opened it are not recorded, and that is usually the first and most important one.
+      </p>
+
+      <h3>3. Turn on the two settings that matter</h3>
+      <ul>
+        <li>
+          <strong>Persist Logs</strong> — without it, every navigation wipes the list and you
+          lose everything up to the last page load. This is the single most common reason a
+          capture has no login in it.
+        </li>
+        <li>
+          <strong>Disable Cache</strong> — makes the browser actually fetch each resource while
+          the inspector is open, so the dependencies show up instead of being served silently
+          from cache.
+        </li>
+      </ul>
+
+      <h3>4. Do the flow one step at a time</h3>
+      <p>
+        Click, wait for the page to settle, then click again. Rapid clicking interleaves requests
+        and makes the ordering harder to read later. Go as far into the flow as you need — all
+        the way to the request you actually want to debug.
+      </p>
+
+      <h3>5. Keep everything in one tab</h3>
+      <p>
+        A link that opens a new tab takes its requests with it: the new tab has its own Network
+        panel, and those requests will <em>not</em> be in your export. This is the other common
+        way a capture ends up broken. Any of these fixes it:
+      </p>
+      <ul>
+        <li>
+          Strip the attribute from every link, by pasting this into the Console once:
+          <pre className="snippet">
+            document.querySelectorAll('[target]').forEach(el =&gt;
+            el.removeAttribute('target'))
+          </pre>
+          Re-run it after each navigation, since a new page brings new links.
+        </li>
+        <li>
+          Or edit the single link: right-click it → <em>Inspect</em>, then in the Inspector
+          right-click the <code>&lt;a&gt;</code> node → <em>Edit as HTML</em> and delete{" "}
+          <code>target="_blank"</code>.
+        </li>
+        <li>
+          Or force Firefox to open everything in the current tab: go to{" "}
+          <code>about:config</code>, accept the warning, and set{" "}
+          <code>browser.link.open_newwindow</code> to <code>1</code>. Set it back to{" "}
+          <code>3</code> when you are done.
+        </li>
+        <li>
+          Or simply copy the link address and paste it into the same tab's address bar.
+        </li>
+      </ul>
+      <p>
+        If a popup does slip through, you can export that tab's HAR separately — but the chain
+        will be broken across the two files, so it is better to avoid it.
+      </p>
+
+      <h3>6. Export with response bodies</h3>
+      <p>
+        Right-click anywhere in the request list → <strong>Save All As HAR</strong> (Firefox) or{" "}
+        <strong>Export HAR (with content)</strong> (Chrome). The bodies are what let a token be
+        traced back to the response that minted it; without them you still get redirects and
+        cookies, but the chain will be thinner. This tool warns you when an export arrives
+        without them.
+      </p>
+
+      <h3>A word of warning</h3>
+      <p>
+        A .har is a complete recording of your traffic: session cookies, bearer tokens, and
+        anything you typed into a form. Firefox scrubs password fields on export; not every tool
+        does. Treat the file as a secret, and do not commit it.
+      </p>
+    </article>
+  );
+}
+
+function Reading() {
+  return (
+    <article>
+      <p className="lede">
+        Every line in the tree means <em>“this request could not have worked without that
+        one”</em>. The label on the line says why.
+      </p>
+
+      <h3>What the label means</h3>
+      <p>
+        A label names the <strong>strongest reason</strong> for the dependency. When one request
+        depends on another for several reasons at once, the extra ones are counted rather than
+        stacked:
+      </p>
+      <table className="kv wide">
+        <tbody>
+          <tr>
+            <td className="k">cookie</td>
+            <td className="v">one reason: this request sends a cookie that one set.</td>
+          </tr>
+          <tr>
+            <td className="k">cookie +1</td>
+            <td className="v">
+              two reasons in total. The strongest is the cookie; one more is hidden. Hover the
+              label to read them all.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">token +8</td>
+            <td className="v">
+              nine reasons — typically a form whose fields were all filled in from the previous
+              response. Common on the last hop before the request you care about.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>The kinds of dependency</h3>
+      <table className="kv wide">
+        <tbody>
+          <tr>
+            <td className="k">
+              <span className="kind-tag redirect">redirect</span>
+            </td>
+            <td className="v">
+              that response was a 3xx whose <code>Location</code> is this request's URL.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag token">token</span>
+            </td>
+            <td className="v">
+              a distinctive value this request sends — a ticket, a CSRF token, a SAML assertion —
+              appears in that response's body or headers. This is the one that matters most when
+              replaying.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag cookie">cookie</span>
+            </td>
+            <td className="v">
+              this request sends a cookie that response issued with <code>Set-Cookie</code>.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag cookie-name">cookie-name</span>
+            </td>
+            <td className="v">
+              same cookie name, but the value has since been rotated — still a dependency, just a
+              less certain one.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag form-post">form-post</span>
+            </td>
+            <td className="v">
+              this POST goes to a <code>&lt;form action&gt;</code> that appeared in that response.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag initiator">initiator</span>
+            </td>
+            <td className="v">
+              the browser itself recorded that request as the initiator. Chrome exports only.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag referer">referer</span>
+            </td>
+            <td className="v">
+              the <code>Referer</code> points at that request. Informational: it shows how you
+              navigated, not something the server strictly required.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
+              <span className="kind-tag body-link">body-link</span>
+            </td>
+            <td className="v">
+              this URL appeared verbatim in that response. A fallback, used when nothing stronger
+              explains the request.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>What the drawing tells you</h3>
+      <ul>
+        <li>
+          <strong>Thick amber animated line</strong> — a step of the chain, the path from the
+          start of the flow to the request you selected.
+        </li>
+        <li>
+          <strong>Solid faint line</strong> — a mandatory dependency that is not a step in the
+          sequence, usually a cookie setter or a token producer off to the side.
+        </li>
+        <li>
+          <strong>Dashed line</strong> — informational only (<code>referer</code>,{" "}
+          <code>body-link</code>). Turn on <em>mandatory only</em> to hide these.
+        </li>
+        <li>
+          Amber cards are the chain, green-edged cards are also required, the blue card is the
+          request you selected.
+        </li>
+      </ul>
+
+      <h3>Why the chain is not simply the shortest path</h3>
+      <p>
+        A session cookie set at the very beginning is still being sent at the very end, which is
+        a single legitimate dependency spanning the whole capture. Taking the shortest route
+        would follow it and report a two-step chain, hiding the entire login. The chain instead
+        follows the most <em>proximate</em> cause at each step, so cookies appear as requirements
+        rather than as shortcuts.
+      </p>
+    </article>
+  );
+}
+
+function Exports() {
+  return (
+    <article>
+      <p className="lede">
+        Four exports, for two different jobs: handing the evidence to someone else, or replaying
+        the flow yourself.
+      </p>
+
+      <h3>Export chain .har</h3>
+      <p>
+        Only the numbered steps — the minimal path from the start of the flow to the request you
+        selected. This is the smallest file that still tells the story, and the right one to
+        attach to a bug report.
+      </p>
+      <p className="muted">
+        It does <em>not</em> include the off-chain requests that set a cookie or minted a token,
+        so replaying from it alone may not work.
+      </p>
+
+      <h3>Export tree .har</h3>
+      <p>
+        The chain <em>plus</em> every request it mandatorily depends on — the cookie setters and
+        token producers listed under “Also mandatory, off the main chain”. This is the file to
+        keep if you want the flow to be reproducible.
+      </p>
+
+      <h3>Export .har (on the Tree tab)</h3>
+      <p>
+        Exactly what the tree is showing, honouring the <em>mandatory only</em> and{" "}
+        <em>include assets</em> toggles. Use it to carve out a subset you have narrowed down by
+        hand.
+      </p>
+
+      <p>
+        All three copy the original entries verbatim and keep them in capture order, so an export
+        reopens here, in the browser's own network panel, or in any other HAR viewer. Re-importing
+        one reproduces the same chain.
+      </p>
+
+      <h3>Copy as curl script / Download .sh</h3>
+      <p>
+        The chain as ordered <code>curl</code> calls sharing a cookie jar. Values that an earlier
+        step produces are <strong>re-extracted from the live response</strong> and passed on in
+        shell variables, so a ticket or a CSRF token is whatever the server just issued rather
+        than the stale one from the capture:
+      </p>
+      <pre className="snippet">
+        {`TICKET="$(grab "$WORK/step01" ticket ST-414-…)"
+curl … "https://idp.example/Authn/External?ticket=\${TICKET}"`}
+      </pre>
+      <p>
+        Each step saves its response under <code>$WORK</code> so you can inspect it. If a value
+        cannot be re-extracted the script falls back to the captured one and prints a warning
+        naming the step. Values minted by a request that is <em>not</em> in the chain are left as
+        captured, with a comment saying which request produced them.
+      </p>
+      <p className="muted">
+        If <em>Copy</em> is refused, the browser is blocking clipboard access because the page is
+        not on <code>https</code> or <code>localhost</code>. Use <em>Download .sh</em> instead —
+        the content is identical.
+      </p>
+    </article>
+  );
+}
+
+function Searching() {
+  return (
+    <article>
+      <p className="lede">
+        The filter box matches the URL. Prefix a term with a field name to search anywhere else.
+      </p>
+      <pre className="snippet">
+        {`cookie-value:1mr0vx2gld      requests carrying that session cookie
+body-field:SAMLResponse      requests posting a SAML assertion
+set-cookie:shib_idp_session  the response that minted it
+status:3xx method:POST       redirecting form submissions
+-host:cdn.example.com        everything except the CDN`}
+      </pre>
+      <p>
+        Terms are combined with AND, matching is case-insensitive substring, a leading{" "}
+        <code>-</code> excludes, and values containing spaces can be quoted. The{" "}
+        <strong>?</strong> button next to the filter box lists every field.
+      </p>
+      <p className="muted">
+        URL-only filtering happens in the browser and stays instant as you type. Field queries
+        reach into headers, cookies and bodies, so they are answered by the server.
+      </p>
+    </article>
+  );
+}

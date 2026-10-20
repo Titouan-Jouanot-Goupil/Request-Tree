@@ -85,8 +85,13 @@ def consumed_values(entry: har.Entry) -> list[tuple[str, str, str]]:
     return out
 
 
-def token_candidates(entry: har.Entry) -> list[tuple[str, str, str]]:
-    """Consumed values distinctive enough to trace back to a producer."""
+def token_candidates(entry: har.Entry) -> list[tuple[str, str, str, str]]:
+    """Consumed values distinctive enough to trace back to a producer.
+
+    Yields ``(location, name, decoded, raw)``. The decoded form is what gets
+    matched against responses; the raw form is what literally appears in the
+    request, which is what a replay script has to substitute.
+    """
     seen: set[str] = set()
     out = []
     for location, name, value in consumed_values(entry):
@@ -94,7 +99,7 @@ def token_candidates(entry: har.Entry) -> list[tuple[str, str, str]]:
         if not is_token_like(decoded) or decoded in seen:
             continue
         seen.add(decoded)
-        out.append((location, name, decoded))
+        out.append((location, name, decoded, value or ""))
     return out
 
 

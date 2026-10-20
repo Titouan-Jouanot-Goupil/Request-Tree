@@ -16,8 +16,9 @@ import RequestNode from "./RequestNode";
 const nodeTypes = { request: RequestNode };
 const edgeTypes = { provenance: ProvenanceEdge };
 
-/** Must match .node-card in styles.css: the minimap needs real dimensions to
- *  draw anything, and giving them up front avoids an empty first paint. */
+/** Must match .node-card in styles.css. Used to place edge labels, and given to
+ *  React Flow as each node's dimensions -- the minimap draws nothing without
+ *  them, since it has no measurements of its own to fall back on. */
 const NODE_WIDTH = 268;
 const NODE_HEIGHT = 66;
 
@@ -35,6 +36,7 @@ const EDGE_COLOR: Record<string, string> = {
 interface Props {
   view: GraphView;
   onSelect: (id: number) => void;
+  onExplain: () => void;
 }
 
 /** Frame the chain, not the whole graph.
@@ -54,7 +56,7 @@ function FrameSpine({ spine, target }: { spine: number[]; target: number }) {
   return null;
 }
 
-function Flow({ view, onSelect }: Props) {
+function Flow({ view, onSelect, onExplain }: Props) {
   const nodes: Node[] = useMemo(() => {
     const roleByStep = new Map(view.steps.map((step) => [step.id, step.role]));
     return view.nodes.map((node) => ({
@@ -179,6 +181,24 @@ function Flow({ view, onSelect }: Props) {
 
   return (
     <div className="tree-wrap">
+      <div className="tree-legend">
+        {[
+          ["redirect", "3xx Location"],
+          ["token", "value from a response"],
+          ["cookie", "Set-Cookie"],
+          ["form-post", "form action"],
+          ["referer", "navigation only"],
+        ].map(([kind, meaning]) => (
+          <span key={kind} title={meaning}>
+            <i style={{ background: EDGE_COLOR[kind] }} />
+            {kind}
+          </span>
+        ))}
+        <span className="muted">“+2” = two more reasons, hover to read them</span>
+        <button className="link" onClick={onExplain}>
+          explain
+        </button>
+      </div>
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -223,8 +243,16 @@ function Flow({ view, onSelect }: Props) {
 }
 
 export default function RequestTree(props: Props) {
+  // React Flow measures each node once and keeps the result in an internal
+  // store. Swapping the node and edge arrays underneath it -- which is what
+  // changing the target or a filter does -- leaves that store stale, and it then
+  // stops drawing edges and minimap blocks entirely. The graph is small and
+  // static, so remounting on a new view is both the simplest and the most
+  // reliable fix: every view starts from a clean measurement pass.
+  const { view } = props;
+  const key = `${view.target}:${view.nodes.length}:${view.edges.length}`;
   return (
-    <ReactFlowProvider>
+    <ReactFlowProvider key={key}>
       <Flow {...props} />
     </ReactFlowProvider>
   );

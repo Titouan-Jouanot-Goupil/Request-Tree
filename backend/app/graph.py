@@ -67,6 +67,10 @@ class Edge:
     kind: str
     weight: int
     why: str
+    #: Machine-readable version of ``why``. Token edges carry the name, the
+    #: value and where in the response it was found, which is what lets a replay
+    #: script re-extract the value instead of hard-coding a stale one.
+    meta: dict | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -76,6 +80,7 @@ class Edge:
             "weight": self.weight,
             "why": self.why,
             "mandatory": self.kind in MANDATORY,
+            "meta": self.meta,
         }
 
 
@@ -92,13 +97,15 @@ class DependencyGraph:
 
     # ---------------------------------------------------------------- building
 
-    def _add(self, child: int, parent: int | None, kind: str, why: str) -> None:
+    def _add(
+        self, child: int, parent: int | None, kind: str, why: str, meta: dict | None = None
+    ) -> None:
         if parent is None or parent >= child:
             return
         bucket = self.parents[child][parent]
         if any(e.kind == kind and e.why == why for e in bucket):
             return
-        bucket.append(Edge(child, parent, kind, WEIGHTS[kind], why))
+        bucket.append(Edge(child, parent, kind, WEIGHTS[kind], why, meta))
 
     def _build(self, raw_entries: list[dict]) -> None:
         idx = self.index
@@ -136,7 +143,7 @@ class DependencyGraph:
             name, value = cookie["name"], cookie["value"]
             j = self.index.latest_before(self.index.cookie_setters.get((name, value), []), i)
             if j is not None:
-                self._add(i, j, "cookie", f"Set-Cookie {name}")
+                self._add(i, j, "cookie", f"Set-Cookie {name}", {"cookie": name, "value": value})
                 continue
             # Same cookie, different value: the server rotated it.
             j = self.index.latest_before(self.index.cookie_setters_by_name.get(name, []), i)
@@ -144,13 +151,25 @@ class DependencyGraph:
                 self._add(i, j, "cookie-name", f"cookie {name} (value since rotated)")
 
     def _edge_tokens(self, i: int, entry: har.Entry) -> None:
-        for location, name, value in token_candidates(entry):
+        for location, name, value, raw in token_candidates(entry):
             # Nearest earlier producer, not the earliest: the value was handed to
             # you by the response just before, not by a page 200 requests back.
             for j in range(i - 1, max(-1, i - TOKEN_LOOKBACK - 1), -1):
                 where = self.index.emitted(j, value)
                 if where:
-                    self._add(i, j, "token", f'{location} "{name}" from {where}')
+                    self._add(
+                        i,
+                        j,
+                        "token",
+                        f'{location} "{name}" from {where}',
+                        {
+                            "location": location,
+                            "name": name,
+                            "value": value,
+                            "raw": raw,
+                            "source": "header" if where == "response header" else "body",
+                        },
+                    )
                     break
 
     def _edge_form_post(self, i: int, entry: har.Entry) -> None:

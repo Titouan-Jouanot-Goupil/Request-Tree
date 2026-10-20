@@ -5,9 +5,10 @@ interface Props {
   busy: boolean;
   progress: number;
   compact?: boolean;
+  onExplain?: () => void;
 }
 
-export default function UploadDropzone({ onFile, busy, progress, compact }: Props) {
+export default function UploadDropzone({ onFile, busy, progress, compact, onExplain }: Props) {
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
@@ -68,8 +69,12 @@ export default function UploadDropzone({ onFile, busy, progress, compact }: Prop
         )}
         <div className="hint">
           Export from the browser's Network panel — Firefox: right-click → “Save All As HAR”.
-          Keep response bodies in the export: they are what lets tokens be traced to
-          the response that minted them.
+          <br />
+          A capture taken with a warm cache, or one that loses half the flow to a new tab,
+          produces a misleading tree.{" "}
+          <button className="link" onClick={onExplain}>
+            How to capture a good .har
+          </button>
         </div>
       </div>
     </div>

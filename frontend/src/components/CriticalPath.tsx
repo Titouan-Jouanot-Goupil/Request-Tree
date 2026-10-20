@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { GraphView, SlimEntry } from "../types";
 import { splitUrl, statusClass } from "../format";
 
@@ -9,6 +10,31 @@ interface Props {
   chainHarUrl: string;
   treeHarUrl: string;
   onSelect: (id: number) => void;
+  onExplain: (section: string) => void;
+}
+
+/** Copying without the async Clipboard API.
+ *
+ * `navigator.clipboard` only exists in a secure context, so it is simply absent
+ * once this is served over plain HTTP behind a proxy — which is the normal way
+ * to run it. */
+function copyFallback(text: string): boolean {
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.position = "fixed";
+  field.style.top = "-1000px";
+  field.style.opacity = "0";
+  document.body.appendChild(field);
+  field.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    copied = false;
+  }
+  document.body.removeChild(field);
+  return copied;
 }
 
 export default function CriticalPath({
@@ -18,59 +44,120 @@ export default function CriticalPath({
   chainHarUrl,
   treeHarUrl,
   onSelect,
+  onExplain,
 }: Props) {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const offSpine = view.requiredSet.filter((id) => !view.spine.includes(id));
   const single = view.spine.length <= 1;
 
-  async function copyScript() {
-    try {
-      const response = await fetch(scriptUrl);
-      await navigator.clipboard.writeText(await response.text());
-    } catch {
-      window.open(scriptUrl, "_blank");
+  // Fetched up front so the click handler can copy synchronously. Awaiting a
+  // fetch inside the handler loses the user gesture, and browsers then refuse
+  // the clipboard write.
+  const [script, setScript] = useState<string | null>(null);
+  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+
+  useEffect(() => {
+    let active = true;
+    setScript(null);
+    setStatus("idle");
+    fetch(scriptUrl)
+      .then((response) => response.text())
+      .then((text) => active && setScript(text))
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [scriptUrl]);
+
+  function copyScript() {
+    if (!script) return;
+    const settle = (ok: boolean) => {
+      setStatus(ok ? "copied" : "failed");
+      window.setTimeout(() => setStatus("idle"), 2500);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(script).then(
+        () => settle(true),
+        () => settle(copyFallback(script)),
+      );
+      return;
     }
+    settle(copyFallback(script));
   }
+
+  const dynamicValues = (script?.match(/^\w+="\$\(grab /gm) ?? []).length;
 
   return (
     <div className="chain">
       <div className="chain-head">
-        <h2>
-          {single ? "No dependencies found" : `${view.spine.length} requests had to happen`}
-        </h2>
+        <h2>{single ? "No dependencies found" : `${view.spine.length} requests had to happen`}</h2>
         <span className="sub">
           starting from <strong>{view.rootLabel}</strong> · {view.stats.ancestors} reachable ·{" "}
           {view.stats.required} mandatory
         </span>
+        <button className="link" onClick={() => onExplain("reading")}>
+          How do I read this?
+        </button>
       </div>
 
       {single && (
         <p className="muted">
-          Nothing in this capture explains request #{view.target}. It may be the first
-          request recorded, or the export may be missing the response bodies and Referer
-          headers that link requests together.
+          Nothing in this capture explains request #{view.target}. It may be the first request
+          recorded, or the export may be missing the response bodies and Referer headers that
+          link requests together —{" "}
+          <button className="link" onClick={() => onExplain("capturing")}>
+            how to capture a complete .har
+          </button>
+          .
         </p>
       )}
 
       {!single && (
-        <div className="chain-actions">
-          <button onClick={copyScript}>Copy as curl script</button>
-          <a href={scriptUrl} download={`request-tree-${view.target}.sh`}>
-            <button>Download .sh</button>
-          </a>
-          {/* Exported HARs reopen here, in the browser's network panel, or in any
-              other HAR viewer -- the entries are the originals, untouched. */}
-          <a href={chainHarUrl}>
-            <button title="Just these steps, as a .har">
-              Export chain .har <span className="count">{view.spine.length}</span>
+        <>
+          <div className="chain-actions">
+            <button onClick={copyScript} disabled={!script}>
+              {status === "copied"
+                ? "Copied"
+                : status === "failed"
+                  ? "Copy blocked — use Download"
+                  : script
+                    ? "Copy as curl script"
+                    : "Preparing script…"}
             </button>
-          </a>
-          <a href={treeHarUrl}>
-            <button title="Every request the target depends on, as a .har">
-              Export tree .har <span className="count">{view.stats.shown}</span>
+            <a href={scriptUrl} download={`request-tree-${view.target}.sh`}>
+              <button>Download .sh</button>
+            </a>
+            <a href={chainHarUrl}>
+              <button title="Only the numbered steps above, as a .har">
+                Export chain .har <span className="count">{view.spine.length}</span>
+              </button>
+            </a>
+            <a href={treeHarUrl}>
+              <button title="The steps plus everything they mandatorily depend on, as a .har">
+                Export tree .har <span className="count">{view.stats.required}</span>
+              </button>
+            </a>
+            <button className="link" onClick={() => onExplain("exports")}>
+              What's the difference?
             </button>
-          </a>
-        </div>
+          </div>
+
+          <p className="muted script-note">
+            {dynamicValues > 0 ? (
+              <>
+                The script re-extracts {dynamicValues} value
+                {dynamicValues === 1 ? "" : "s"} from each live response and passes them on in
+                shell variables, so tickets and tokens are the ones the server just issued
+                rather than the stale ones from this capture.
+              </>
+            ) : (
+              <>
+                No value in this chain could be traced to an earlier step's response, so the
+                script replays the captured values as-is.
+              </>
+            )}
+          </p>
+        </>
       )}
 
       {view.steps.map((step, index) => {
@@ -97,7 +184,10 @@ export default function CriticalPath({
                 </span>
                 <span className="role">{step.role}</span>
                 {step.aborted && (
-                  <span className="role" title="status 0: the browser recorded this request incompletely">
+                  <span
+                    className="role"
+                    title="status 0: the browser recorded this request incompletely"
+                  >
                     incomplete capture
                   </span>
                 )}
@@ -122,7 +212,8 @@ export default function CriticalPath({
           <h3>Also mandatory, off the main chain</h3>
           <p>
             These are not steps in the sequence, but the chain depends on them — they set a
-            cookie or minted a token that a step above reuses.
+            cookie or minted a token that a step above reuses. They are included in{" "}
+            <strong>Export tree .har</strong>.
           </p>
           <div className="chip-row">
             {offSpine.map((id) => {

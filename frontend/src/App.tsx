@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import type { GraphView, SearchField, SessionDetail, SessionMeta } from "./types";
 import CriticalPath from "./components/CriticalPath";
+import Guide, { type GuideSection } from "./components/Guide";
 import Inspector from "./components/Inspector";
 import RequestTree from "./components/RequestTree";
 import SessionBar from "./components/SessionBar";
@@ -19,6 +20,7 @@ export default function App() {
   // Selections you have visited, so exploring the tree is reversible.
   const [history, setHistory] = useState<number[]>([]);
   const [fields, setFields] = useState<SearchField[]>([]);
+  const [guide, setGuide] = useState<GuideSection | null>(null);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
   const [includeStatic, setIncludeStatic] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -157,9 +159,16 @@ export default function App() {
           </div>
           <div className="spacer" />
           <SessionBar sessions={sessions} current={null} onPick={loadSession} onDelete={onDelete} />
+          <button onClick={() => setGuide("capturing")}>Guide</button>
         </header>
         {error && <div className="banner error">{error}</div>}
-        <UploadDropzone onFile={onFile} busy={busy} progress={progress} />
+        <UploadDropzone
+          onFile={onFile}
+          busy={busy}
+          progress={progress}
+          onExplain={() => setGuide("capturing")}
+        />
+        <Guide open={guide} onClose={() => setGuide(null)} />
       </div>
     );
   }
@@ -175,6 +184,9 @@ export default function App() {
         <SessionBar sessions={sessions} current={meta} onPick={loadSession} onDelete={onDelete} />
         <UploadDropzone onFile={onFile} busy={busy} progress={progress} compact />
         <div className="spacer" />
+        <button onClick={() => setGuide("capturing")} title="How to capture, read and export">
+          Guide
+        </button>
         <div className="meta">
           {meta.entryCount} requests · {meta.hosts.length} hosts
           {meta.creator ? ` · ${meta.creator} ${meta.creatorVersion ?? ""}` : ""}
@@ -184,6 +196,8 @@ export default function App() {
 
       {error && <div className="banner error">{error}</div>}
       {signalWarning && <div className="banner">{signalWarning}</div>}
+
+      <Guide open={guide} onClose={() => setGuide(null)} />
 
       <div className="panes">
         <div className="pane-left">
@@ -277,7 +291,11 @@ export default function App() {
                   : "Analysing…"}
               </div>
             ) : tab === "tree" ? (
-              <RequestTree view={view} onSelect={select} />
+              <RequestTree
+                view={view}
+                onSelect={select}
+                onExplain={() => setGuide("reading")}
+              />
             ) : tab === "chain" ? (
               <CriticalPath
                 view={view}
@@ -287,6 +305,7 @@ export default function App() {
                 chainHarUrl={api.harUrl(meta.id, view.target, "chain")}
                 treeHarUrl={api.harUrl(meta.id, view.target, "required")}
                 onSelect={select}
+                onExplain={(section) => setGuide(section as GuideSection)}
               />
             ) : (
               <Inspector sessionId={meta.id} entryId={target} onSelect={select} />
