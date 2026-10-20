@@ -94,6 +94,7 @@ class DependencyGraph:
         )
         self._build(raw_entries)
         self.seeds = detect_seeds(entries)
+        self._reaching_auth: set[int] | None = None
 
     # ---------------------------------------------------------------- building
 
@@ -215,6 +216,34 @@ class DependencyGraph:
     def edges_of(self, child: int) -> dict[int, list[Edge]]:
         return self.parents.get(child, {})
 
+    def nodes_reaching_auth(self) -> set[int]:
+        """Nodes from which a sign-in can still be reached by following parents.
+
+        Walking only the strongest edge at each fork loses the login whenever a
+        slightly weaker edge was the one explaining it -- a redirect usually
+        outranks the token edge that carries a ticket back to the credential
+        POST, and the redirect's branch can dead-end at the first page load.
+        Knowing which branches still lead to a sign-in lets the walk prefer them.
+        """
+        if self._reaching_auth is not None:
+            return self._reaching_auth
+
+        wanted = {seed.index for seed in self.seeds if seed.is_auth}
+        children: dict[int, set[int]] = collections.defaultdict(set)
+        for child, parents in self.parents.items():
+            for parent in parents:
+                children[parent].add(child)
+
+        reached = set(wanted)
+        stack = list(wanted)
+        while stack:
+            for child in children.get(stack.pop(), ()):
+                if child not in reached:
+                    reached.add(child)
+                    stack.append(child)
+        self._reaching_auth = reached
+        return reached
+
     def ancestors(self, target: int) -> set[int]:
         """Every request the target transitively depends on."""
         seen = {target}
@@ -259,6 +288,8 @@ class DependencyGraph:
         ]
         stop_rank = min(reachable_ranks) if reachable_ranks else None
 
+        anchored = self.nodes_reaching_auth()
+
         path = [target]
         seen = {target}
         while len(path) <= _MAX_SPINE:
@@ -267,10 +298,20 @@ class DependencyGraph:
                 seed = seed_by_index.get(current)
                 if seed and seed.is_auth and seed.rank == stop_rank:
                     break
+
+            options = [
+                (parent, edges)
+                for parent, edges in self.edges_of(current).items()
+                if parent not in seen
+            ]
+            # A branch that still leads to a sign-in explains more than a
+            # nominally stronger edge that dead-ends at the first page load, so
+            # it wins outright; rank only decides between equals.
+            towards_login = [item for item in options if item[0] in anchored]
+            pool = towards_login or options
+
             best: tuple[tuple[int, int], int] | None = None
-            for parent, edges in self.edges_of(current).items():
-                if parent in seen:
-                    continue
+            for parent, edges in pool:
                 # strongest kind first, then nearest in time
                 key = (min(SPINE_RANK[e.kind] for e in edges), -parent)
                 if best is None or key < best[0]:

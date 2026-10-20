@@ -30,6 +30,28 @@ Then open <http://localhost:8080> and drop in a `.har`.
 There is no nginx in this project by design — put your own reverse proxy in front
 of port 8080.
 
+### Checking which build you are running
+
+The header shows a build fingerprint, and `/api/health` reports the same one:
+
+```bash
+curl -s localhost:8080/api/health
+```
+
+It is a hash of the server sources plus the built bundle, so it changes whenever
+either does. If it does not change after a rebuild, the container is not running
+the image you just built:
+
+```bash
+docker compose down -v
+docker compose build --no-cache
+docker compose up
+```
+
+`index.html` is served with `no-store`, so a cached shell can no longer pin an
+old hashed bundle — but a proxy in front of port 8080 can still do it, and the
+fingerprint is how you tell.
+
 ### Uploading a capture needs no rebuild and no restart
 
 The image contains code only; captures are runtime data. Uploading posts to the
@@ -181,6 +203,17 @@ is fixed — in a single-column chain there is nowhere left to move a label to,
 and it ends up drawn over a node card. `backend/tests/test_layout.py` asserts no
 label overlaps another label or a node, for every target and every filter
 combination.
+
+### The chain follows the sign-in, not just the strongest edge
+
+Picking the strongest dependency at each fork is not enough to find the login. A
+redirect outranks the token edge that carries a ticket back to the credential
+POST, and the redirect's branch often dead-ends at the first page load — leaving
+the login present in the graph but missing from the chain, and a replay script
+that correctly but uselessly reports it cannot authenticate. When a branch still
+leads to a sign-in it is preferred outright, and rank only decides between
+equals. `test_a_reachable_login_is_always_on_the_chain` asserts that a login in
+the capture is never left off a chain that depends on it.
 
 ### The chain is not a shortest path
 

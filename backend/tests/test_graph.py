@@ -197,3 +197,58 @@ def test_selecting_every_entry_never_raises(load):
         for i in range(len(entries)):
             view = build_view(graph, i)
             assert view["spine"][-1] == i
+
+
+# ------------------------------------------- the chain must find the sign-in
+
+
+def auth_seeds(graph):
+    return {seed.index for seed in graph.seeds if seed.is_auth}
+
+
+@pytest.mark.parametrize(
+    "name", ["saml.har", "oauth.har", "form.har", "plain.har", "chrome.har"]
+)
+def test_a_reachable_login_is_always_on_the_chain(load, name):
+    """If the capture contains the sign-in and the target depends on it, the
+    chain has to go through it.
+
+    Walking only the strongest edge at each fork does not guarantee this: a
+    redirect outranks the token edge carrying a ticket back to the credential
+    POST, and the redirect's branch can dead-end at the first page load. The
+    login is then in the graph but missing from the chain, and the replay script
+    correctly but uselessly reports that it cannot authenticate.
+    """
+    entries, graph, _ = load(name)
+    auth = auth_seeds(graph)
+    for target in range(len(entries)):
+        reachable = {i for i in auth if i in graph.ancestors(target)} - {target}
+        if not reachable:
+            continue
+        spine, _ = graph.spine(target)
+        assert set(spine) & auth, (
+            f"{name} #{target}: chain {spine} skips the login(s) {sorted(reachable)}"
+        )
+
+
+def test_a_weaker_edge_wins_when_it_is_the_one_explaining_the_login(load):
+    """The specific shape that was getting it wrong."""
+    entries, graph, _ = load("oauth.har")
+    target = next(i for i, e in enumerate(entries) if "/v1/orders" in e.url)
+    spine, label = graph.spine(target)
+    assert label == "credentials submitted"
+    assert spine[0] in auth_seeds(graph)
+
+
+def test_startsatlogin_reports_the_truth(load):
+    from app.graph import build_view
+
+    entries, graph, _ = load("saml.har")
+    target = next(i for i, e in enumerate(entries) if "/portal/Agenda.aspx" in e.url)
+    view = build_view(graph, target)
+    assert view["startsAtLogin"] is True
+
+    # a capture with no sign-in at all must say so rather than claim one
+    entries, graph, _ = load("plain.har")
+    view = build_view(graph, len(entries) - 1)
+    assert view["startsAtLogin"] is False

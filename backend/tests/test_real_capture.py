@@ -129,3 +129,35 @@ def test_degrading_the_capture_never_breaks_analysis(real):
         parsed, _ = har.parse(json.dumps({"log": {"entries": mutated}}).encode())
         view = build_view(DependencyGraph(parsed, mutated), target)
         assert view["spine"][-1] == target, f"{label}: lost the target"
+
+
+def test_no_target_loses_a_login_that_is_in_the_capture(real):
+    """This capture contains two sign-ins; any request that depends on one must
+    have it on its chain, or the replay script cannot authenticate."""
+    entries, graph, _ = real
+    auth = {seed.index for seed in graph.seeds if seed.is_auth}
+    assert len(auth) >= 2, "the capture is expected to contain the CAS logins"
+
+    skipped = []
+    for target in range(len(entries)):
+        reachable = {i for i in auth if i in graph.ancestors(target)} - {target}
+        if not reachable:
+            continue
+        spine, _ = graph.spine(target)
+        if not set(spine) & auth:
+            skipped.append(target)
+    assert skipped == [], f"{len(skipped)} targets lose the login, e.g. {skipped[:5]}"
+
+
+def test_a_ticket_consumer_is_traced_back_to_the_credential_post(real):
+    """#143 asks CAS for a ticket; the chain must reach the POST that signed in,
+    not stop at the first page load."""
+    entries, graph, _ = real
+    target = next(
+        i for i, e in enumerate(entries)
+        if e.url.startswith("https://cas.imtbs-tsp.eu/cas/login") and e.method == "GET"
+    )
+    spine, label = graph.spine(target)
+    assert label == "credentials submitted"
+    assert entries[spine[0]].method == "POST"
+    assert "cas" in entries[spine[0]].host

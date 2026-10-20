@@ -635,3 +635,5 @@ pre.body mark.hit { scroll-margin: 60px; }
   line-height: 1.55;
   max-width: 82ch;
 }
+
+.build { color: var(--text-faint); font-family: var(--mono); font-size: 11px; }

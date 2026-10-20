@@ -31,3 +31,5 @@ class SessionDetail(BaseModel):
 class HealthReport(BaseModel):
     status: str
     sessions: int
+    #: Fingerprint of the running code; see config.build_id().
+    build: str

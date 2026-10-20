@@ -1,6 +1,7 @@
 import type {
   EntryDetail,
   GraphView,
+  Health,
   SearchField,
   SearchResult,
   SessionDetail,
@@ -22,6 +23,8 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 export const api = {
+  health: () => fetch("/api/health", { cache: "no-store" }).then(json<Health>),
+
   listSessions: () => fetch("/api/sessions").then(json<SessionMeta[]>),
 
   /** Uploading is a plain runtime call -- no rebuild, no restart. */

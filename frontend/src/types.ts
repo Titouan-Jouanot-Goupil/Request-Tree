@@ -185,3 +185,11 @@ export interface SearchResult {
   /** entry id (as a string key) -> where the query matched */
   matches: Record<string, SearchMatch[]>;
 }
+
+export interface Health {
+  status: string;
+  sessions: number;
+  /** Fingerprint of the running server + bundle, shown in the header so a
+   *  stale container or cached page is obvious instead of mysterious. */
+  build: string;
+}

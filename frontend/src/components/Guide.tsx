@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 
-export type GuideSection = "capturing" | "reading" | "exports" | "searching";
+export type GuideSection = "capturing" | "reading" | "exports" | "searching" | "running";
 
 const SECTIONS: { id: GuideSection; title: string }[] = [
   { id: "capturing", title: "Capturing a good .har" },
   { id: "reading", title: "Reading the tree" },
   { id: "exports", title: "Exports" },
   { id: "searching", title: "Searching" },
+  { id: "running", title: "Running it" },
 ];
 
 interface Props {
@@ -58,6 +59,7 @@ export default function Guide({ open, onClose }: Props) {
           {section === "reading" && <Reading />}
           {section === "exports" && <Exports />}
           {section === "searching" && <Searching />}
+          {section === "running" && <Running />}
         </div>
       </div>
     </div>
@@ -304,6 +306,15 @@ function Reading() {
         spacing varies down the tree, and why a label is never drawn over a card.
       </p>
 
+      <h3>How the chain finds the sign-in</h3>
+      <p>
+        At a fork the chain prefers whichever branch still leads to a login, and only falls
+        back to “strongest dependency wins” when neither does. Without that it is easy to lose
+        the sign-in: a redirect outranks the token edge carrying a ticket back to the password
+        POST, and the redirect's branch often dead-ends at the first page load. If a chain
+        tells you it contains no login, the capture genuinely does not have one on that path.
+      </p>
+
       <h3>Why the chain is not simply the shortest path</h3>
       <p>
         A session cookie set at the very beginning is still being sent at the very end, which is
@@ -379,6 +390,37 @@ curl … "https://idp.example/Authn/External?ticket=\${TICKET}"`}
         If <em>Copy</em> is refused, the browser is blocking clipboard access because the page is
         not on <code>https</code> or <code>localhost</code>. Use <em>Download .sh</em> instead —
         the content is identical.
+      </p>
+    </article>
+  );
+}
+
+function Running() {
+  return (
+    <article>
+      <p className="lede">
+        If what you are looking at does not match what you expect after a rebuild, check the
+        build fingerprint before anything else.
+      </p>
+      <h3>Which build am I running?</h3>
+      <p>
+        The fingerprint in the header is a hash of the server sources and the built frontend
+        bundle, so it changes whenever either does. The API reports the same value:
+      </p>
+      <pre className="snippet">curl -s localhost:8080/api/health</pre>
+      <p>
+        If it does not change after a rebuild, the container is not running the image you just
+        built. Force a clean one:
+      </p>
+      <pre className="snippet">
+        {`docker compose down -v
+docker compose build --no-cache
+docker compose up`}
+      </pre>
+      <p className="muted">
+        The page itself is served with <code>no-store</code>, so a cached shell cannot pin an
+        old bundle. A caching proxy in front of the port still can — comparing the fingerprint
+        against a direct request to the container settles it.
       </p>
     </article>
   );

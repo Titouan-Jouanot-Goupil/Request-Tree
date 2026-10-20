@@ -30,9 +30,27 @@ def upload(client, name="saml.har", payload=None):
     return response.json()
 
 
-def test_health_is_reachable(client):
+def test_health_reports_a_build_fingerprint(client):
     body = client.get("/api/health").json()
     assert body["status"] == "ok"
+    # Lets you tell whether a container is running the image you think it is.
+    assert len(body["build"]) == 12 and body["build"].isalnum()
+
+
+def test_the_shell_is_never_cached(client, monkeypatch, tmp_path):
+    """A cached index.html names an old hashed bundle, pinning a stale build
+    even after the image is rebuilt."""
+    from app import main
+
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "index.html").write_text("<!doctype html><title>x</title>")
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+
+    response = client.get("/")
+    if response.status_code == 404:
+        pytest.skip("frontend not built in this checkout")
+    assert "no-store" in response.headers.get("cache-control", "")
 
 
 def test_upload_then_fetch_timeline_and_graph(client):

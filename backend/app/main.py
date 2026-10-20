@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import har, replay, search, store
-from .config import DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
+from .config import BUILD_ID, DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
 from .graph import build_view
 from .models import HealthReport, SessionDetail, SessionMeta
 
@@ -23,6 +23,7 @@ log = logging.getLogger("request-tree")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    log.info("request-tree build %s", BUILD_ID)
     removed = store.sweep()
     if removed:
         log.info("retention sweep removed %d session(s)", removed)
@@ -42,7 +43,7 @@ app = FastAPI(
 
 @app.get("/api/health", response_model=HealthReport)
 def health() -> HealthReport:
-    return HealthReport(status="ok", sessions=len(store.list_sessions()))
+    return HealthReport(status="ok", sessions=len(store.list_sessions()), build=BUILD_ID)
 
 
 @app.get("/api/sessions", response_model=list[SessionMeta])
@@ -240,4 +241,9 @@ if STATIC_DIR.is_dir():
         index = STATIC_DIR / "index.html"
         if not index.is_file():
             raise HTTPException(404, "frontend not built")
-        return FileResponse(index)
+        # The shell must never be cached: it names the hashed bundle, so a stale
+        # copy pins an old build forever even after the image is rebuilt.
+        return FileResponse(
+            index,
+            headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
+        )

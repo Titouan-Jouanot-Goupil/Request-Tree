@@ -23,6 +23,7 @@ export default function App() {
   const [guide, setGuide] = useState<GuideSection | null>(null);
   // What the active search is looking for, so every pane can highlight it.
   const [needles, setNeedles] = useState<string[]>([]);
+  const [build, setBuild] = useState<string | null>(null);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
   const [includeStatic, setIncludeStatic] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -39,6 +40,10 @@ export default function App() {
     } catch (cause) {
       setError(`Could not load that capture: ${(cause as Error).message}`);
     }
+  }, []);
+
+  useEffect(() => {
+    api.health().then((h) => setBuild(h.build)).catch(() => setBuild(null));
   }, []);
 
   // The searchable fields are served by the API so the help stays truthful.
@@ -162,6 +167,8 @@ export default function App() {
           <div className="spacer" />
           <SessionBar sessions={sessions} current={null} onPick={loadSession} onDelete={onDelete} />
           <button onClick={() => setGuide("capturing")}>Guide</button>
+          <div className="spacer" />
+          {build && <div className="meta">build {build}</div>}
         </header>
         {error && <div className="banner error">{error}</div>}
         <UploadDropzone
@@ -193,6 +200,12 @@ export default function App() {
           {meta.entryCount} requests · {meta.hosts.length} hosts
           {meta.creator ? ` · ${meta.creator} ${meta.creatorVersion ?? ""}` : ""}
           {meta.seeds.length > 0 ? ` · ${meta.seeds.length} auth step(s) detected` : ""}
+          {build && (
+            <span className="build" title="Fingerprint of the running server and bundle">
+              {" "}
+              · build {build}
+            </span>
+          )}
         </div>
       </header>
 
