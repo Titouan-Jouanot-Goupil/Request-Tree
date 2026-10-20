@@ -137,7 +137,12 @@ check() {
   local n="$1" expected="$2" what="$3" got=""
   got=$(cat "$WORK/step${n}.code" 2>/dev/null || true)
   : "${got:=000}"
-  if [ "$got" = "$expected" ]; then
+  if [ "$expected" = "000" ]; then
+    # The browser recorded this one incompletely, so there is nothing to compare
+    # against and no reason to call the replay divergent.
+    printf 'step %s: HTTP %-3s %s   (not fully captured, nothing to compare)\n' \
+      "$n" "$got" "$what"
+  elif [ "$got" = "$expected" ]; then
     printf 'step %s: HTTP %-3s %s\n' "$n" "$got" "$what"
   else
     printf 'step %s: HTTP %-3s %s   <-- the capture had %s\n' "$n" "$got" "$what" "$expected" >&2
@@ -156,6 +161,11 @@ from it. The usual causes, in order of likelihood:
   * a ticket or token has expired and the server rejected it
   * the server treats curl differently from a browser (User-Agent, TLS, or a
     header this script does not replay)
+
+A step that reports "curl exited 56" usually means the server closed the TLS
+connection without a close_notify, which OpenSSL 3.x treats as an error. If the
+step also reported an HTTP status then the response did arrive; compare the body
+under the responses directory against the capture to see whether it is complete.
 The responses are saved under the directory printed above; comparing one against
 the same step in the capture usually makes it obvious which it was.
 NOTE
@@ -163,22 +173,36 @@ fi
 '''
 
 _GRAB = r'''
-# Pull a value out of a saved response. Tries the three shapes these values
-# actually take: a query parameter on a redirect, an HTML form field, and a JSON
-# property. Falls back to the value from the capture, which is almost certainly
-# stale -- the warning names the step to go and look at.
+# Pull a value out of a saved response. Tries the shapes these values actually
+# take: a query parameter on a redirect, an HTML form field either way round,
+# and a JSON property.
+#
+# Two quite different things can go wrong, and they need different answers, so
+# they are reported differently: the field may be missing from the response
+# altogether -- meaning the live flow genuinely differs from the captured one --
+# or it may be there in a shape none of the patterns match.
 grab() {
-  local prefix="$1" name="$2" fallback="$3" value=""
+  local prefix="$1" name="$2" fallback="$3" value="" present=0
   for file in "${prefix}.headers" "${prefix}.body"; do
     [ -s "$file" ] || continue
+    grep -qF -- "$name" "$file" 2>/dev/null && present=1
     value=$(sed -n "s/.*[?&]${name}=\([^&\"'[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    [ -n "$value" ] || value=$(sed -n "s/.*value=[\"']\([^\"']*\)[\"'][^>]*name=[\"']${name}[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     if [ -n "$value" ]; then break; fi
   done
   if [ -z "$value" ]; then
-    printf 'warning: could not re-extract %s from %s; using the captured value\n' \
-      "$name" "$prefix" >&2
+    if [ "$present" = 0 ]; then
+      printf 'note: %s is absent from the response at %s. The capture had it, so the\n' \
+        "$name" "$prefix" >&2
+      printf '      live flow differs here -- often server-side state built up by pages\n' >&2
+      printf '      this chain does not visit. Sending the captured value instead.\n' >&2
+    else
+      printf 'warning: %s appears in %s but none of the patterns could parse it out;\n' \
+        "$name" "$prefix" >&2
+      printf '         sending the captured value. Worth looking at that file.\n' >&2
+    fi
     value="$fallback"
   fi
   printf '%s' "$value"
@@ -212,6 +236,10 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
             flags.append(f"--data-urlencode {bindings.interpolate(pair)}")
     elif entry.postTextPreview:
         flags.append(f"--data-raw {bindings.interpolate(entry.postTextPreview)}")
+    elif entry.method in ("POST", "PUT", "PATCH"):
+        # curl sends no Content-Length for a body-less POST, and servers that
+        # require one answer 411. The browser sent "Content-Length: 0" here.
+        flags.append("-H 'Content-Length: 0'")
 
     flags.append(bindings.interpolate(entry.url))
     return flags
@@ -320,7 +348,8 @@ def as_curl_script(
         lines.extend(f"  {flag} \\" for flag in flags[:-1])
         lines.append(
             f'  {flags[-1]} > "$WORK/step{human:02d}.code" '
-            f"|| printf 'step {human:02d}: curl failed (exit %s)\\n' \"$?\" >&2"
+            f"|| printf 'step {human:02d}: curl exited %s -- the response may be "
+            f"truncated\\n' \"$?\" >&2"
         )
         expected = entry.status if entry.status else "000"
         label = f"{entry.method} {entry.path}"

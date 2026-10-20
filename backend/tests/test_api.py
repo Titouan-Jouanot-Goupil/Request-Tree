@@ -55,11 +55,11 @@ def test_the_shell_is_never_cached(client, monkeypatch, tmp_path):
 
 def test_upload_then_fetch_timeline_and_graph(client):
     meta = upload(client)
-    assert meta["entryCount"] == 10
+    assert meta["entryCount"] == 11
     assert meta["creator"] == "synthetic"
 
     detail = client.get(f"/api/sessions/{meta['id']}").json()
-    assert len(detail["entries"]) == 10
+    assert len(detail["entries"]) == 11
     # the timeline payload must stay slim: no headers, no bodies
     assert "reqHeaders" not in detail["entries"][0]
     assert "bodyPreview" not in detail["entries"][0]
@@ -98,7 +98,7 @@ def test_uploading_a_second_har_does_not_disturb_the_first(client):
     first = upload(client, "form.har")
     second = upload(client, "saml.har")
     assert first["id"] != second["id"]
-    for meta, expected in ((first, 7), (second, 10)):
+    for meta, expected in ((first, 7), (second, 11)):
         assert client.get(f"/api/sessions/{meta['id']}").json()["meta"]["entryCount"] == expected
 
 

@@ -211,6 +211,13 @@ write("saml.har", [
           cookies=[("ASPSESSION", SESSION_ROTATED), ("AuthProvider", AUTH_PROVIDER)],
           req=[{"name": "Referer", "value": "https://app.example.org/portal/Default.aspx"}],
           body="<h1>agenda</h1>"),
+    # A POST with no body at all. The browser still sends "Content-Length: 0";
+    # curl does not unless told to, and servers that require it answer 411.
+    entry("POST", "https://app.example.org/portal/Ping.aspx", 200,
+          cookies=[("ASPSESSION", SESSION_ROTATED)],
+          req=[{"name": "Content-Length", "value": "0"},
+               {"name": "Referer", "value": "https://app.example.org/portal/Agenda.aspx?id=190"}],
+          body="ok"),
 ])
 
 # ------------------------------- 5. Chrome-style export: _initiator, _resourceType

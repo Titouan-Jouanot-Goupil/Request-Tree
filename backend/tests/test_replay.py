@@ -117,7 +117,7 @@ def test_grab_extracts_from_the_three_response_shapes(load, tmp_path):
         "jwt-FRESH",
         "STALE-FALLBACK",
     ]
-    assert "could not re-extract nope" in result.stderr
+    assert "nope is absent from the response" in result.stderr
 
 
 def test_substituted_strings_are_shell_safe(load):
@@ -142,3 +142,145 @@ def test_steps_save_their_responses_for_extraction(load):
     for step in range(1, len(spine) + 1):
         assert f'-D "$WORK/step{step:02d}.headers"' in script
         assert f'-o "$WORK/step{step:02d}.body"' in script
+
+
+# ------------------------------------------- things a real server complained about
+
+
+def test_a_post_with_no_body_still_declares_its_length(load):
+    """A body-less POST without Content-Length gets HTTP 411 from IIS and
+    friends; the browser sent "Content-Length: 0" and so must the replay."""
+    entries, graph, _ = load("saml.har")
+    bodyless = next(
+        i for i, e in enumerate(entries) if e.method == "POST" and not e.postParams
+    )
+    script = replay.as_curl_script(graph, [bodyless], bodyless)
+    assert "-H 'Content-Length: 0'" in script
+
+
+def test_a_post_with_a_body_does_not_get_a_zero_length_header(load):
+    entries, graph, _ = load("saml.har")
+    with_body = next(
+        i for i, e in enumerate(entries) if e.method == "POST" and e.postParams
+    )
+    script = replay.as_curl_script(graph, [with_body], with_body)
+    assert "-H 'Content-Length: 0'" not in script
+
+
+def test_get_requests_never_declare_a_body_length(load):
+    entries, graph, _ = load("saml.har")
+    gets = [i for i, e in enumerate(entries) if e.method == "GET"]
+    script = replay.as_curl_script(graph, gets, gets[-1])
+    assert "-H 'Content-Length: 0'" not in script
+
+
+def test_an_incompletely_captured_step_is_not_called_divergent(load):
+    """An entry recorded with status 0 has no status to compare against, so
+    flagging the replay as divergent over it is noise."""
+    entries, graph, _ = load("saml.har")
+    aborted = next(i for i, e in enumerate(entries) if e.aborted)
+    script = replay.as_curl_script(graph, [aborted], aborted)
+    assert "check 01 000" in script
+    assert 'if [ "$expected" = "000" ]' in script
+    assert "nothing to compare" in script
+
+
+@needs_bash
+def test_the_check_helper_skips_uncaptured_steps(load, tmp_path):
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    helper = re.search(r"^check\(\) \{.*?^\}", script, re.M | re.S)
+    assert helper
+
+    (tmp_path / "step01.code").write_text("200")
+    (tmp_path / "step02.code").write_text("500")
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        textwrap.dedent(f"""
+        set -uo pipefail
+        WORK="{tmp_path}"
+        DIVERGED=0
+        {helper.group(0)}
+        check 01 000 'uncaptured'
+        echo "DIVERGED=$DIVERGED"
+        check 02 200 'real mismatch'
+        echo "DIVERGED=$DIVERGED"
+        """)
+    )
+    result = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    # the uncaptured step must not set the flag; the genuine mismatch must
+    assert result.stdout.count("DIVERGED=0") == 1
+    assert "DIVERGED=1" in result.stdout
+    assert "nothing to compare" in result.stdout
+
+
+@needs_bash
+def test_grab_handles_either_attribute_order(load, tmp_path):
+    """Some pages emit value= before name=."""
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    helper = re.search(r"^grab\(\) \{.*?^\}", script, re.M | re.S)
+    assert helper
+
+    (tmp_path / "a.headers").write_text("")
+    (tmp_path / "a.body").write_text(
+        '<input type="hidden" name="sessionIdentification_Portail" '
+        'value="Portail|Portail|843|843||">'
+    )
+    (tmp_path / "b.headers").write_text("")
+    (tmp_path / "b.body").write_text(
+        '<input type="hidden" value="Portail|Portail|843|843||" '
+        'name="sessionIdentification_Portail">'
+    )
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        textwrap.dedent(f"""
+        set -uo pipefail
+        {helper.group(0)}
+        grab "{tmp_path}/a" sessionIdentification_Portail STALE; echo
+        grab "{tmp_path}/b" sessionIdentification_Portail STALE; echo
+        """)
+    )
+    result = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Portail|Portail|843|843||",
+        "Portail|Portail|843|843||",
+    ]
+
+
+@needs_bash
+def test_grab_distinguishes_absent_from_unparseable(load, tmp_path):
+    """"The field is not in the response" and "the field is there but I cannot
+    read it" mean different things and need different answers."""
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    helper = re.search(r"^grab\(\) \{.*?^\}", script, re.M | re.S)
+    assert helper
+
+    (tmp_path / "absent.headers").write_text("")
+    (tmp_path / "absent.body").write_text("<form><input name='other' value='x'></form>")
+    (tmp_path / "odd.headers").write_text("")
+    # present, but in a shape none of the patterns match
+    (tmp_path / "odd.body").write_text("sessionIdentification_Portail := Portail|843")
+
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        textwrap.dedent(f"""
+        set -uo pipefail
+        {helper.group(0)}
+        grab "{tmp_path}/absent" sessionIdentification_Portail CAPTURED; echo
+        grab "{tmp_path}/odd" sessionIdentification_Portail CAPTURED; echo
+        """)
+    )
+    result = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["CAPTURED", "CAPTURED"]
+
+    assert "is absent from the response" in result.stderr
+    assert "live flow differs here" in result.stderr
+    assert "none of the patterns could parse it out" in result.stderr
+
+
+def test_the_epilogue_explains_a_truncated_transfer(load):
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    assert "curl exited 56" in script
+    assert "close_notify" in script

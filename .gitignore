@@ -9,4 +9,12 @@ __pycache__/
 # Captures can contain live credentials: never commit them.
 *.har
 !backend/tests/fixtures/*.har
+
+# Replay output is just as sensitive: generated scripts carry captured tokens,
+# and a run's log contains the SAML assertions and session cookies the server
+# actually issued.
+ERROR.md
+*.sh
+!backend/**/*.sh
+request-tree-*.har
 *.tsbuildinfo
