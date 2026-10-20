@@ -5,6 +5,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+.env
 
 # Captures can contain live credentials: never commit them.
 *.har
