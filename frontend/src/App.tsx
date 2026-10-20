@@ -3,6 +3,7 @@ import { api } from "./api";
 import type { GraphView, SearchField, SessionDetail, SessionMeta } from "./types";
 import CriticalPath from "./components/CriticalPath";
 import Guide, { type GuideSection } from "./components/Guide";
+import Logo from "./components/Logo";
 import Inspector from "./components/Inspector";
 import RequestTree from "./components/RequestTree";
 import SessionBar from "./components/SessionBar";
@@ -162,6 +163,7 @@ export default function App() {
       <div className="app">
         <header className="topbar">
           <div className="brand">
+            <Logo />
             request<span>-tree</span>
           </div>
           <div className="spacer" />
@@ -188,6 +190,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
+          <Logo />
           request<span>-tree</span>
         </div>
         <SessionBar sessions={sessions} current={meta} onPick={loadSession} onDelete={onDelete} />

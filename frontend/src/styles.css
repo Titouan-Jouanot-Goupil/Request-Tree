@@ -637,3 +637,6 @@ pre.body mark.hit { scroll-margin: 60px; }
 }
 
 .build { color: var(--text-faint); font-family: var(--mono); font-size: 11px; }
+
+.brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; flex: none; }
+.logo { flex: none; display: block; }

@@ -1,5 +1,7 @@
 # request-tree
 
+<img src="frontend/public/favicon.svg" width="40" align="left" hspace="12" alt="">
+
 Upload a `.har` from your browser's network inspector, click any request, and see
 **the chain of requests that had to happen first** — from the POST where
 credentials were submitted, through the redirects and `Set-Cookie` grants and
@@ -283,4 +285,5 @@ frontend/src/
   components/Inspector.tsx      headers, cookies, params, body
   components/Highlight.tsx      marks search hits in any text
   components/Guide.tsx          the in-app explanations
+  components/Logo.tsx           the mark, drawn from the same colour tokens
 ```
