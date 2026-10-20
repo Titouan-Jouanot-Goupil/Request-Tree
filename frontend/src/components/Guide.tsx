@@ -435,6 +435,33 @@ docker compose up`}
         old bundle. A caching proxy in front of the port still can — comparing the fingerprint
         against a direct request to the container settles it.
       </p>
+
+      <h3>Behind a reverse proxy</h3>
+      <p>
+        nginx forwards the original path untouched when <code>proxy_pass</code> has no trailing
+        URI, so this app answers under the prefix itself. Set <code>BASE_PATH</code> in{" "}
+        <code>.env</code> to match the location block:
+      </p>
+      <pre className="snippet">
+        {`location /reverse {
+    proxy_pass http://127.0.0.1:8081;
+    client_max_body_size 256m;
+}
+
+# .env
+PUBLISH_PORT=8081
+BASE_PATH=/reverse`}
+      </pre>
+      <p>
+        A trailing slash on <code>proxy_pass</code> makes nginx strip the prefix instead, and
+        then <code>BASE_PATH</code> must be empty. Raise{" "}
+        <code>client_max_body_size</code> to match <code>MAX_UPLOAD_MB</code>, or large captures
+        are rejected by the proxy before they reach the app.
+      </p>
+      <p className="muted">
+        Changing the sub-path needs a restart, not a rebuild: the bundle uses relative asset
+        URLs and is told where it lives by a tag the server injects.
+      </p>
     </article>
   );
 }

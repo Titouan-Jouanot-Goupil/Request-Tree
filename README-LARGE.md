@@ -32,6 +32,38 @@ Then open <http://localhost:8080> and drop in a `.har`.
 There is no nginx in this project by design — put your own reverse proxy in front
 of port 8080.
 
+Copy `.env.example` to `.env` first if you want to change the port, the upload
+limit, or the sub-path. There is no nginx in this project by design — put your
+own reverse proxy in front of it.
+
+### Behind a reverse proxy
+
+nginx forwards the original path untouched when `proxy_pass` has no trailing
+URI, so the app has to answer under the prefix itself. Set `BASE_PATH` to match
+the location block:
+
+```nginx
+location /reverse {
+    proxy_pass http://127.0.0.1:8081;
+    client_max_body_size 256m;   # captures are large; match MAX_UPLOAD_MB
+}
+```
+
+```ini
+# .env
+PUBLISH_PORT=8081
+BASE_PATH=/reverse
+```
+
+If you add a trailing slash (`proxy_pass http://127.0.0.1:8081/;`) nginx strips
+the prefix instead, and `BASE_PATH` must be left empty.
+
+The bundle is built with relative asset URLs and told where it lives by a
+`<base>` tag the server injects into the shell, so **one image serves any
+sub-path** — changing `BASE_PATH` needs a restart, never a rebuild. With a
+prefix configured the root deliberately 404s rather than half-working, so a
+mismatched proxy fails loudly.
+
 ### Checking which build you are running
 
 Every instance checks itself on startup and on `/api/health`: it analyses a tiny

@@ -29,8 +29,9 @@ docker compose up --build
 
 Then open <http://localhost:8080> and drop in a `.har`.
 
-There is no nginx in this project by design — put your own reverse proxy in front
-of port 8080.
+Copy `.env.example` to `.env` first if you want to change the port, the upload
+limit, or the sub-path. There is no nginx in this project by design — put your
+own reverse proxy in front of it.
 
 ### Docker Swarm
 

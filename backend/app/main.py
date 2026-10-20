@@ -5,16 +5,24 @@ rebuild, no restart, no container interaction.
 """
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from . import har, replay, search, selftest, store
 from . import config as config_module
-from .config import BUILD_ID, DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
+from .config import BASE_PATH, BUILD_ID, DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
 from .graph import build_view
 from .models import HealthReport, SessionDetail, SessionMeta
 
@@ -39,12 +47,15 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(
+#: Routes live on this app. When BASE_PATH is set it is mounted inside an outer
+#: app at the end of this module, so every route answers under the prefix.
+api = FastAPI(
     title="request-tree",
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
-    lifespan=lifespan,
+    lifespan=None if BASE_PATH else lifespan,
 )
+app = api
 
 
 # ------------------------------------------------------------------------ API
@@ -317,11 +328,31 @@ def session_path_script(session_id: str, target: int = Query(..., ge=0)) -> str:
 
 # ------------------------------------------------------------- static frontend
 
-if STATIC_DIR.is_dir():
-    app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
+def _index_html(index: Path) -> str:
+    """The shell, told where it is mounted.
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def spa(full_path: str) -> FileResponse:
+    The bundle is built with relative asset URLs, so a <base> tag is enough to
+    make every asset resolve under the prefix, and the same image works at any
+    sub-path without being rebuilt. The explicit global is what the API client
+    uses, so its requests do not depend on <base> resolution rules.
+    """
+    html = index.read_text(encoding="utf-8")
+    prefix = f"{BASE_PATH}/" if BASE_PATH else "/"
+    injected = (
+        f'<base href="{prefix}">'
+        f'<script>window.__BASE_PATH__={json.dumps(BASE_PATH)}</script>'
+    )
+    marker = "<head>"
+    if marker in html:
+        return html.replace(marker, marker + injected, 1)
+    return injected + html
+
+
+if STATIC_DIR.is_dir():
+    api.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
+
+    @api.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str):
         """Serve built files, falling back to index.html for client-side routes."""
         candidate = (STATIC_DIR / full_path).resolve()
         if (
@@ -335,7 +366,27 @@ if STATIC_DIR.is_dir():
             raise HTTPException(404, "frontend not built")
         # The shell must never be cached: it names the hashed bundle, so a stale
         # copy pins an old build forever even after the image is rebuilt.
-        return FileResponse(
-            index,
+        return HTMLResponse(
+            _index_html(index),
             headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
         )
+
+
+# ------------------------------------------------------------- reverse proxy
+
+if BASE_PATH:
+    # nginx with `proxy_pass http://host:port;` (no trailing URI) forwards the
+    # original path untouched, so the app itself has to answer under the prefix.
+    # Mounting is explicit and version-proof; root_path has meant subtly
+    # different things across Starlette and uvicorn releases.
+    app = FastAPI(
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.mount(BASE_PATH, api)
+
+    @app.get("/", include_in_schema=False)
+    def _to_base() -> RedirectResponse:
+        return RedirectResponse(f"{BASE_PATH}/")

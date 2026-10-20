@@ -13,6 +13,28 @@ def _int(name: str, default: int) -> int:
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 STATIC_DIR = Path(os.environ.get("STATIC_DIR", "/srv/static"))
 
+
+def _base_path(raw: str) -> str:
+    """Normalize a sub-path to "" or "/prefix".
+
+    Set this when the app is served under a sub-path by a reverse proxy that
+    does *not* strip it -- which is what nginx does when `proxy_pass` has no
+    trailing URI:
+
+        location /reverse { proxy_pass http://127.0.0.1:8081; }
+
+    With a trailing slash on proxy_pass nginx strips the prefix instead, and
+    then BASE_PATH must be left empty.
+    """
+    raw = (raw or "").strip().strip('"').strip("'")
+    if not raw or raw == "/":
+        return ""
+    return "/" + raw.strip("/")
+
+
+#: Sub-path this instance is served under, e.g. "/reverse". Empty means root.
+BASE_PATH = _base_path(os.environ.get("BASE_PATH", ""))
+
 MAX_UPLOAD_MB = _int("MAX_UPLOAD_MB", 256)
 BODY_PREVIEW_KB = _int("BODY_PREVIEW_KB", 64)
 

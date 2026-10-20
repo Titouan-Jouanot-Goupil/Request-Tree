@@ -8,6 +8,16 @@ import type {
   SessionMeta,
 } from "./types";
 
+/** Sub-path this app is served under, injected into the shell by the server.
+ *  Empty at the root; "/reverse" behind `location /reverse` in nginx. */
+const BASE: string =
+  (window as unknown as { __BASE_PATH__?: string }).__BASE_PATH__ ?? "";
+
+/** Absolute URL for an API path, correct at the root or under a sub-path. */
+export function url(path: string): string {
+  return `${BASE}${path}`;
+}
+
 async function json<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
@@ -23,9 +33,9 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 export const api = {
-  health: () => fetch("/api/health", { cache: "no-store" }).then(json<Health>),
+  health: () => fetch(url("/api/health"), { cache: "no-store" }).then(json<Health>),
 
-  listSessions: () => fetch("/api/sessions").then(json<SessionMeta[]>),
+  listSessions: () => fetch(url("/api/sessions")).then(json<SessionMeta[]>),
 
   /** Uploading is a plain runtime call -- no rebuild, no restart. */
   upload(file: File, onProgress?: (fraction: number) => void): Promise<SessionMeta> {
@@ -34,7 +44,7 @@ export const api = {
     // XHR rather than fetch: upload progress matters for large captures.
     return new Promise((resolve, reject) => {
       const request = new XMLHttpRequest();
-      request.open("POST", "/api/sessions");
+      request.open("POST", url("/api/sessions"));
       request.upload.onprogress = (event) => {
         if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
       };
@@ -56,15 +66,15 @@ export const api = {
     });
   },
 
-  session: (id: string) => fetch(`/api/sessions/${id}`).then(json<SessionDetail>),
+  session: (id: string) => fetch(url(`/api/sessions/${id}`)).then(json<SessionDetail>),
 
   deleteSession: (id: string) =>
-    fetch(`/api/sessions/${id}`, { method: "DELETE" }).then((r) => {
+    fetch(url(`/api/sessions/${id}`), { method: "DELETE" }).then((r) => {
       if (!r.ok && r.status !== 404) throw new Error("could not delete session");
     }),
 
   entry: (id: string, entryId: number) =>
-    fetch(`/api/sessions/${id}/entries/${entryId}`).then(json<EntryDetail>),
+    fetch(url(`/api/sessions/${id}/entries/${entryId}`)).then(json<EntryDetail>),
 
   graph: (
     id: string,
@@ -74,20 +84,20 @@ export const api = {
     const params = new URLSearchParams({ target: String(target) });
     if (options.mandatoryOnly) params.set("mandatoryOnly", "true");
     if (options.includeStatic === false) params.set("includeStatic", "false");
-    return fetch(`/api/sessions/${id}/graph?${params}`).then(json<GraphView>);
+    return fetch(url(`/api/sessions/${id}/graph?${params}`)).then(json<GraphView>);
   },
 
   /** Field-aware filtering. Runs server-side because it reaches into headers,
    *  cookies and bodies, none of which the timeline payload carries. */
   search: (id: string, q: string) =>
-    fetch(`/api/sessions/${id}/search?q=${encodeURIComponent(q)}`).then(json<SearchResult>),
+    fetch(url(`/api/sessions/${id}/search?q=${encodeURIComponent(q)}`)).then(json<SearchResult>),
 
   searchFields: () =>
-    fetch("/api/search/fields")
+    fetch(url("/api/search/fields"))
       .then(json<{ fields: SearchField[] }>)
       .then((body) => body.fields),
 
-  scriptUrl: (id: string, target: number) => `/api/sessions/${id}/path.sh?target=${target}`,
+  scriptUrl: (id: string, target: number) => url(`/api/sessions/${id}/path.sh?target=${target}`),
 
   harUrl: (
     id: string,
@@ -98,6 +108,6 @@ export const api = {
     const params = new URLSearchParams({ target: String(target), scope });
     if (options.mandatoryOnly) params.set("mandatoryOnly", "true");
     if (options.includeStatic === false) params.set("includeStatic", "false");
-    return `/api/sessions/${id}/subtree.har?${params}`;
+    return url(`/api/sessions/${id}/subtree.har?${params}`);
   },
 };
