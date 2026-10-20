@@ -1,0 +1,177 @@
+"""API surface, persistence and the degraded captures we have to tolerate."""
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """A fresh app whose data volume is a temp directory."""
+    from app import config, store
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    store._cache.clear()
+    from app import main
+
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
+    with TestClient(main.app) as c:
+        yield c
+
+
+def upload(client, name="saml.har", payload=None):
+    data = payload if payload is not None else (FIXTURES / name).read_bytes()
+    response = client.post("/api/sessions", files={"file": (name, data, "application/json")})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_health_is_reachable(client):
+    body = client.get("/api/health").json()
+    assert body["status"] == "ok"
+
+
+def test_upload_then_fetch_timeline_and_graph(client):
+    meta = upload(client)
+    assert meta["entryCount"] == 10
+    assert meta["creator"] == "synthetic"
+
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    assert len(detail["entries"]) == 10
+    # the timeline payload must stay slim: no headers, no bodies
+    assert "reqHeaders" not in detail["entries"][0]
+    assert "bodyPreview" not in detail["entries"][0]
+
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    graph = client.get(f"/api/sessions/{meta['id']}/graph", params={"target": target}).json()
+    assert graph["rootLabel"] == "credentials submitted"
+    assert graph["spine"][-1] == target
+    assert len(graph["spine"]) >= 6
+
+
+def test_entry_detail_exposes_headers_and_both_edge_directions(client):
+    meta = upload(client)
+    detail = client.get(f"/api/sessions/{meta['id']}/entries/0").json()
+    assert detail["method"] == "GET"
+    assert "respHeaders" in detail and "bodyPreview" in detail
+    assert isinstance(detail["dependsOn"], list)
+    assert isinstance(detail["dependents"], list)
+    assert detail["dependents"], "entry 0 sets cookies that later requests carry"
+
+
+def test_sessions_persist_and_can_be_listed_and_deleted(client):
+    first = upload(client, "form.har")
+    second = upload(client, "oauth.har")
+    listing = client.get("/api/sessions").json()
+    assert [s["id"] for s in listing] == [second["id"], first["id"]]  # newest first
+
+    assert client.delete(f"/api/sessions/{first['id']}").status_code == 204
+    assert [s["id"] for s in client.get("/api/sessions").json()] == [second["id"]]
+    assert client.get(f"/api/sessions/{first['id']}").status_code == 404
+
+
+def test_uploading_a_second_har_does_not_disturb_the_first(client):
+    """Uploads are runtime data: a new capture never invalidates an existing one
+    and never requires a rebuild or restart."""
+    first = upload(client, "form.har")
+    second = upload(client, "saml.har")
+    assert first["id"] != second["id"]
+    for meta, expected in ((first, 7), (second, 10)):
+        assert client.get(f"/api/sessions/{meta['id']}").json()["meta"]["entryCount"] == expected
+
+
+def test_curl_export_lists_the_chain_in_order(client):
+    meta = upload(client)
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    script = client.get(f"/api/sessions/{meta['id']}/path.sh", params={"target": target}).text
+    assert script.startswith("#!/usr/bin/env bash")
+    assert "cas/login" in script and "Agenda.aspx" in script
+    assert script.count("curl") == len(
+        client.get(f"/api/sessions/{meta['id']}/graph", params={"target": target}).json()["spine"]
+    )
+
+
+# ------------------------------------------------------------ degraded captures
+
+
+def _stripped(name, mutate):
+    doc = json.loads((FIXTURES / name).read_text())
+    for entry in doc["log"]["entries"]:
+        mutate(entry)
+    return json.dumps(doc).encode()
+
+
+def test_capture_without_response_bodies_still_analyses_and_is_flagged(client):
+    payload = _stripped("saml.har", lambda e: e["response"]["content"].pop("text", None))
+    meta = upload(client, "stripped.har", payload)
+    assert meta["signals"]["responseBodies"] == 0
+    assert meta["signals"]["bodiesMissing"] is True
+
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    graph = client.get(f"/api/sessions/{meta['id']}/graph", params={"target": target}).json()
+    assert graph["spine"][-1] == target  # degraded, but never broken
+
+
+def test_capture_without_referer_headers_still_analyses(client):
+    def drop_referer(entry):
+        entry["request"]["headers"] = [
+            h for h in entry["request"].get("headers", []) if h["name"].lower() != "referer"
+        ]
+
+    payload = _stripped("saml.har", drop_referer)
+    meta = upload(client, "noreferer.har", payload)
+    assert meta["signals"]["withReferer"] == 0
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    graph = client.get(f"/api/sessions/{meta['id']}/graph", params={"target": target}).json()
+    assert graph["rootLabel"] == "credentials submitted"
+
+
+@pytest.mark.parametrize("payload", [b"", b"not a har", b'{"log":{"entries":[]}}'])
+def test_unreadable_uploads_are_rejected_cleanly(client, payload):
+    response = client.post(
+        "/api/sessions", files={"file": ("bad.har", payload, "application/json")}
+    )
+    assert response.status_code == 400
+    assert "detail" in response.json()
+
+
+def test_oversized_upload_is_rejected(client, monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "MAX_UPLOAD_MB", 0)
+    response = client.post(
+        "/api/sessions", files={"file": ("big.har", b"x" * 2048, "application/json")}
+    )
+    assert response.status_code == 413
+
+
+def test_unknown_session_and_target_return_404(client):
+    meta = upload(client, "plain.har")
+    assert client.get("/api/sessions/" + "0" * 32).status_code == 404
+    assert client.get("/api/sessions/not-an-id").status_code == 404
+    assert client.get(
+        f"/api/sessions/{meta['id']}/graph", params={"target": 9999}
+    ).status_code == 404
+    assert client.get(f"/api/sessions/{meta['id']}/entries/9999").status_code == 404
+
+
+def test_retention_sweep_drops_old_sessions(client, monkeypatch, tmp_path):
+    from app import config, store
+
+    meta = upload(client, "plain.har")
+    stale = tmp_path / meta["id"] / "meta.json"
+    doc = json.loads(stale.read_text())
+    doc["uploadedAt"] = 0
+    stale.write_text(json.dumps(doc))
+
+    monkeypatch.setattr(store, "SESSION_RETENTION_DAYS", 30)
+    assert store.sweep() == 1
+    assert store.list_sessions() == []
+    _ = config

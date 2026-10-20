@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# Captures can contain live credentials: never commit them.
+*.har
+!backend/tests/fixtures/*.har
+*.tsbuildinfo

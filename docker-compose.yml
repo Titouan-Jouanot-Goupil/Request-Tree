@@ -1,0 +1,28 @@
+# One service, one image, one port. Put your own reverse proxy in front of 8080.
+#
+#   docker compose up --build            local
+#   docker compose build                 then: docker stack deploy -c docker-compose.yml request-tree
+#
+# Swarm notes: `build:` is ignored by `docker stack deploy`, which uses `image:`,
+# so build (and push to a registry for multi-node) first. There is deliberately
+# no container_name, no depends_on, no bind mount and no top-level `restart:` --
+# none of those work in swarm. `replicas: 1` because the volume is node-local.
+services:
+  request-tree:
+    build: .
+    image: request-tree:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - sessions:/data
+    environment:
+      MAX_UPLOAD_MB: "256"
+      SESSION_RETENTION_DAYS: "30"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+
+volumes:
+  sessions:
