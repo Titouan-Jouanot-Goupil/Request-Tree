@@ -165,6 +165,17 @@ capture, OAuth2 + PKCE with a JWT bearer and no cookies at all, a classic form
 login with a CSRF token and a session cookie, and a site with no auth (which
 falls back to the first document navigation).
 
+### Labels are placed by the layout, not nudged afterwards
+
+Where an edge label goes is decided server-side, together with the node
+positions: each row gap is made exactly tall enough for the labels that belong
+in it, and labels sharing a gap take separate rows when they would otherwise
+touch. Positioning them in the browser cannot work, because by then the layout
+is fixed — in a single-column chain there is nowhere left to move a label to,
+and it ends up drawn over a node card. `backend/tests/test_layout.py` asserts no
+label overlaps another label or a node, for every target and every filter
+combination.
+
 ### The chain is not a shortest path
 
 A long-lived session cookie creates a single mandatory edge from an early request

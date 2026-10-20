@@ -297,6 +297,13 @@ function Reading() {
         </li>
       </ul>
 
+      <h3>Why the rows are not evenly spaced</h3>
+      <p>
+        Each gap between two rows is made exactly tall enough for the labels that belong in it,
+        so a hop carrying eight reasons gets more room than one carrying none. That is why the
+        spacing varies down the tree, and why a label is never drawn over a card.
+      </p>
+
       <h3>Why the chain is not simply the shortest path</h3>
       <p>
         A session cookie set at the very beginning is still being sent at the very end, which is

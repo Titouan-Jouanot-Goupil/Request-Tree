@@ -1,15 +1,17 @@
 import { useEffect, useMemo } from "react";
 import {
   Background,
+  ViewportPortal,
   Controls,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useStore,
   type Edge,
   type Node,
 } from "@xyflow/react";
-import type { GraphEdge, GraphView } from "../types";
+import type { GraphEdge, GraphLabel, GraphView } from "../types";
 import ProvenanceEdge from "./ProvenanceEdge";
 import RequestNode from "./RequestNode";
 
@@ -56,6 +58,34 @@ function FrameSpine({ spine, target }: { spine: number[]; target: number }) {
   return null;
 }
 
+/** The labels, drawn in flow coordinates at the positions the layout chose.
+ *
+ * Hidden when zoomed too far out to read, where they would only add visual mud. */
+function EdgeLabels({ labels }: { labels: GraphLabel[] }) {
+  const zoom = useStore((state) => state.transform[2]);
+  return (
+    <ViewportPortal>
+      {labels.map((label) => {
+        const threshold = label.onSpine ? 0.3 : label.mandatory ? 0.42 : 0.7;
+        if (zoom < threshold) return null;
+        return (
+          <div
+            key={label.key}
+            className={`edge-chip ${label.kind}${label.onSpine ? " on-spine" : ""}`}
+            style={{
+              position: "absolute",
+              transform: `translate(-50%, -50%) translate(${label.x}px, ${label.y}px)`,
+            }}
+            title={label.why}
+          >
+            {label.text}
+          </div>
+        );
+      })}
+    </ViewportPortal>
+  );
+}
+
 function Flow({ view, onSelect, onExplain }: Props) {
   const nodes: Node[] = useMemo(() => {
     const roleByStep = new Map(view.steps.map((step) => [step.id, step.role]));
@@ -72,11 +102,8 @@ function Flow({ view, onSelect, onExplain }: Props) {
   }, [view]);
 
   const edges: Edge[] = useMemo(() => {
-    const nodeById = new Map(view.nodes.map((node) => [node.id, node]));
-
-    // Several signals often justify the same pair -- a redirect that also hands
-    // over a ticket, say. Collapse them into one line labelled by the strongest,
-    // with the rest in the tooltip, so the graph stays readable.
+    // One line per dependent pair; the reasons are collapsed into the label the
+    // server computed for it.
     const grouped = new Map<string, GraphEdge[]>();
     for (const edge of view.edges) {
       const key = `${edge.from}->${edge.to}`;
@@ -85,72 +112,9 @@ function Flow({ view, onSelect, onExplain }: Props) {
       else grouped.set(key, [edge]);
     }
 
-    interface Placed {
-      key: string;
-      label: string;
-      x: number;
-      y: number;
-      halfWidth: number;
-    }
-
-    // Labels are laid out in flow coordinates, where the geometry is fixed: the
-    // viewport only scales it, so anything separated here stays separated at
-    // every zoom level.
-    const anchors: (Placed & { span: number })[] = [];
-    for (const [key, group] of grouped) {
-      const source = nodeById.get(group[0].from);
-      const target = nodeById.get(group[0].to);
-      if (!source || !target) continue;
-      const sorted = [...group].sort((a, b) => a.weight - b.weight);
-      const label =
-        sorted.length > 1 ? `${sorted[0].kind} +${sorted.length - 1}` : sorted[0].kind;
-
-      const sx = source.x + NODE_WIDTH / 2;
-      const sy = source.y + NODE_HEIGHT;
-      const tx = target.x + NODE_WIDTH / 2;
-      const ty = target.y;
-      const span = target.layer - source.layer;
-      // Short hops read best labelled at the midpoint. Long ones get their label
-      // near the source, which is the node the reader is trying to identify.
-      const t = span > 1 ? 0.14 : 0.5;
-
-      anchors.push({
-        key,
-        label,
-        x: sx + (tx - sx) * t,
-        y: sy + (ty - sy) * t,
-        halfWidth: (label.length * 5.6 + 12) / 2,
-        span,
-      });
-    }
-
-    // Greedy de-overlap. One node that sets a cookie early fans out to everything
-    // afterwards, so its labels all start life stacked on top of each other near
-    // that shared source; nudging each one clear is simpler and more reliable
-    // than trying to pick non-colliding positions analytically.
-    const LABEL_HEIGHT = 17;
-    const placed: Placed[] = [];
-    anchors.sort((a, b) => a.span - b.span || a.y - b.y);
-    for (const anchor of anchors) {
-      let { y } = anchor;
-      for (let attempt = 0; attempt < 40; attempt++) {
-        const clash = placed.find(
-          (other) =>
-            Math.abs(other.y - y) < LABEL_HEIGHT &&
-            Math.abs(other.x - anchor.x) < other.halfWidth + anchor.halfWidth + 4,
-        );
-        if (!clash) break;
-        y = clash.y + LABEL_HEIGHT;
-      }
-      placed.push({ ...anchor, y });
-    }
-    const labelAt = new Map(placed.map((item) => [item.key, item]));
-
     return [...grouped.entries()].map(([key, group]) => {
-      const sorted = [...group].sort((a, b) => a.weight - b.weight);
-      const primary = sorted[0];
+      const primary = [...group].sort((a, b) => a.weight - b.weight)[0];
       const onSpine = group.some((edge) => edge.onSpine);
-      const spot = labelAt.get(key);
       return {
         id: key,
         type: "provenance",
@@ -165,15 +129,6 @@ function Flow({ view, onSelect, onExplain }: Props) {
           // keep it faint enough to read through.
           opacity: onSpine ? 1 : primary.mandatory ? 0.38 : 0.16,
           strokeDasharray: primary.mandatory ? undefined : "4 3",
-        },
-        data: {
-          kind: primary.kind,
-          label: spot?.label ?? primary.kind,
-          why: sorted.map((edge) => `${edge.kind}: ${edge.why}`).join("\n"),
-          mandatory: primary.mandatory,
-          onSpine,
-          labelX: spot?.x ?? 0,
-          labelY: spot?.y ?? 0,
         },
       } satisfies Edge;
     });
@@ -214,6 +169,7 @@ function Flow({ view, onSelect, onExplain }: Props) {
         nodesConnectable={false}
       >
         <FrameSpine spine={view.spine} target={view.target} />
+        <EdgeLabels labels={view.labels} />
         <Background color="#20262f" gap={18} />
         <Controls showInteractive={false} />
         <MiniMap

@@ -95,6 +95,19 @@ export interface GraphNode {
   spineIndex: number | null;
 }
 
+export interface GraphLabel {
+  key: string;
+  from: number;
+  to: number;
+  text: string;
+  x: number;
+  y: number;
+  kind: EdgeKind;
+  mandatory: boolean;
+  onSpine: boolean;
+  why: string;
+}
+
 export interface Step {
   position: number;
   id: number;
@@ -118,6 +131,7 @@ export interface GraphView {
   ancestors: number[];
   nodes: GraphNode[];
   edges: GraphEdge[];
+  labels: GraphLabel[];
   seeds: Seed[];
   stats: { ancestors: number; required: number; spineLength: number; shown: number };
 }

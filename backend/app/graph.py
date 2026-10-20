@@ -344,42 +344,136 @@ def detect_seeds(entries: list[har.Entry]) -> list[Seed]:
 # --------------------------------------------------------------------- layout
 
 COL_WIDTH = 300
-ROW_HEIGHT = 92
+NODE_HEIGHT = 66
+NODE_WIDTH = 268
+#: Height of one edge label, and the breathing room around a band of them.
+LABEL_HEIGHT = 18
+BAND_PADDING = 8
+#: Minimum vertical gap between two rows of nodes, even with no labels at all.
+MIN_GAP = 26
 
 
-def layout(graph: DependencyGraph, nodes: set[int], spine: list[int]) -> dict[int, dict]:
-    """Layered top-to-bottom placement: the spine runs down column 0.
+def _label_text(edges: list[Edge]) -> str:
+    """The strongest reason, plus a count of the others."""
+    strongest = min(edges, key=lambda e: (SPINE_RANK[e.kind], e.weight))
+    extra = len(edges) - 1
+    return f"{strongest.kind} +{extra}" if extra else strongest.kind
 
-    Layer is the longest path from a root within the induced subgraph, so an edge
-    never points upwards and the spine reads as a straight descent.
+
+def _label_width(text: str) -> float:
+    # 9.5px monospace plus padding and border; see .edge-chip in styles.css.
+    return len(text) * 5.6 + 14
+
+
+def layout(graph: "DependencyGraph", nodes: set[int], spine: list[int]) -> tuple[dict, list[dict]]:
+    """Place the nodes and their edge labels together.
+
+    Labels used to be positioned in the browser, which could only nudge them
+    around a layout that had already been fixed -- and in a single-column chain
+    there is nowhere to nudge to, so they ended up drawn over the node cards.
+    Sizing each row gap to fit the labels that belong in it removes the conflict
+    instead of trying to resolve it afterwards.
     """
     ordered = sorted(nodes)
-    induced = {
-        n: [p for p in graph.edges_of(n) if p in nodes] for n in ordered
-    }
+    induced = {n: [p for p in graph.edges_of(n) if p in nodes] for n in ordered}
 
     layer: dict[int, int] = {}
-    for n in ordered:  # ascending index == topological order (parents precede children)
-        parents = induced[n]
-        layer[n] = max((layer[p] + 1 for p in parents), default=0)
+    for n in ordered:  # ascending index is a topological order
+        layer[n] = max((layer[p] + 1 for p in induced[n]), default=0)
 
     spine_rank = {n: k for k, n in enumerate(spine)}
-    # Keep the spine on a single descending line even when siblings share a layer.
     by_layer: dict[int, list[int]] = collections.defaultdict(list)
     for n in ordered:
         by_layer[layer[n]].append(n)
-
-    positions: dict[int, dict] = {}
-    for layer_index, members in by_layer.items():
+    for members in by_layer.values():
         members.sort(key=lambda n: (n not in spine_rank, n))
+
+    column: dict[int, int] = {}
+    for members in by_layer.values():
         for row, n in enumerate(members):
-            positions[n] = {
-                "layer": layer_index,
-                "row": row,
-                "x": row * COL_WIDTH,
-                "y": layer_index * ROW_HEIGHT,
+            column[n] = row
+
+    # Every label belongs to the band just below its source node, so which band
+    # it lands in never depends on where the rows end up.
+    grouped: dict[tuple[int, int], list[Edge]] = collections.defaultdict(list)
+    for child in ordered:
+        for parent, edges in graph.edges_of(child).items():
+            if parent in nodes:
+                grouped[(parent, child)].extend(edges)
+
+    bands: dict[int, list[dict]] = collections.defaultdict(list)
+    for (parent, child), edges in grouped.items():
+        text = _label_text(edges)
+        source_x = column[parent] * COL_WIDTH + NODE_WIDTH / 2
+        target_x = column[child] * COL_WIDTH + NODE_WIDTH / 2
+        bands[layer[parent]].append(
+            {
+                "key": f"{parent}->{child}",
+                "from": parent,
+                "to": child,
+                "text": text,
+                # Pull long edges slightly towards their target so the label
+                # still reads as belonging to that line.
+                "x": source_x + (target_x - source_x) * 0.15,
+                "width": _label_width(text),
             }
-    return positions
+        )
+
+    # Within a band, labels share a row whenever they are far enough apart
+    # horizontally; otherwise they take the next row down. The band is then tall
+    # enough for however many rows that needed.
+    rows_per_band: dict[int, int] = {}
+    for band, labels in bands.items():
+        labels.sort(key=lambda item: item["x"])
+        placed: list[list[dict]] = []
+        for label in labels:
+            for row, occupants in enumerate(placed):
+                clash = any(
+                    abs(other["x"] - label["x"]) < (other["width"] + label["width"]) / 2 + 8
+                    for other in occupants
+                )
+                if not clash:
+                    occupants.append(label)
+                    label["row"] = row
+                    break
+            else:
+                label["row"] = len(placed)
+                placed.append([label])
+        rows_per_band[band] = max(len(placed), 1)
+
+    # Walk down the layers, giving each gap exactly the height its labels need.
+    top: dict[int, float] = {}
+    y = 0.0
+    for index in range(max(by_layer) + 1 if by_layer else 1):
+        top[index] = y
+        needed = rows_per_band.get(index, 0) * LABEL_HEIGHT + 2 * BAND_PADDING
+        y += NODE_HEIGHT + max(MIN_GAP, needed)
+
+    positions = {
+        n: {
+            "layer": layer[n],
+            "row": column[n],
+            "x": column[n] * COL_WIDTH,
+            "y": top[layer[n]],
+        }
+        for n in ordered
+    }
+
+    label_payload = []
+    for band, labels in bands.items():
+        band_top = top[band] + NODE_HEIGHT
+        for label in labels:
+            label_payload.append(
+                {
+                    "key": label["key"],
+                    "from": label["from"],
+                    "to": label["to"],
+                    "text": label["text"],
+                    "x": label["x"],
+                    "y": band_top + BAND_PADDING + label["row"] * LABEL_HEIGHT + LABEL_HEIGHT / 2,
+                }
+            )
+    return positions, label_payload
 
 
 def build_view(graph: DependencyGraph, target: int, mandatory_only: bool = False,
@@ -399,7 +493,7 @@ def build_view(graph: DependencyGraph, target: int, mandatory_only: bool = False
             if n in required or n == target or graph.entries[n].resourceType not in static
         }
 
-    positions = layout(graph, nodes, spine_path)
+    positions, labels = layout(graph, nodes, spine_path)
     spine_set = set(spine_path)
 
     node_payload = []
@@ -474,9 +568,30 @@ def build_view(graph: DependencyGraph, target: int, mandatory_only: bool = False
             }
         )
 
+    # Decorate the labels the layout produced with the styling the UI needs.
+    edge_by_key = {}
+    for edge in edge_payload:
+        edge_by_key.setdefault(f"{edge['from']}->{edge['to']}", []).append(edge)
+    label_payload = []
+    for label in labels:
+        group = edge_by_key.get(label["key"])
+        if not group:
+            continue
+        strongest = min(group, key=lambda e: (SPINE_RANK[e["kind"]], e["weight"]))
+        label_payload.append(
+            {
+                **label,
+                "kind": strongest["kind"],
+                "mandatory": strongest["mandatory"],
+                "onSpine": any(e["onSpine"] for e in group),
+                "why": "\n".join(f"{e['kind']}: {e['why']}" for e in group),
+            }
+        )
+
     return {
         "target": target,
         "spine": spine_path,
+        "labels": label_payload,
         "rootLabel": root_label,
         "steps": steps,
         "requiredSet": sorted(required),
