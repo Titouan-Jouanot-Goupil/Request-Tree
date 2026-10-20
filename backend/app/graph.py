@@ -124,9 +124,10 @@ class DependencyGraph:
         _ = idx
 
     def _edge_redirect(self, i: int, entry: har.Entry) -> None:
+        here = har.normalize_url(entry.url)
         for j in range(i - 1, max(-1, i - _REDIRECT_LOOKBACK), -1):
             target = self.entries[j].redirectURL
-            if target and target == entry.url:
+            if target and target == here:
                 self._add(i, j, "redirect", f"HTTP {self.entries[j].status} Location")
                 return
 
@@ -135,7 +136,9 @@ class DependencyGraph:
         initiator = (raw.get("_initiator") or {}).get("url")
         if not initiator:
             return
-        j = self.index.latest_before(self.index.by_url.get(initiator, []), i)
+        j = self.index.latest_before(
+            self.index.by_url.get(har.normalize_url(initiator), []), i
+        )
         if j is not None:
             self._add(i, j, "initiator", f"initiated by {initiator[:80]}")
 
@@ -187,7 +190,7 @@ class DependencyGraph:
                     resolved = urllib.parse.urljoin(base, action)
                 except Exception:
                     continue
-                if resolved == entry.url:
+                if har.normalize_url(resolved) == har.normalize_url(entry.url):
                     self._add(i, j, "form-post", "<form action> in response body")
                     return
 
@@ -195,7 +198,8 @@ class DependencyGraph:
         referer = har.header(entry.reqHeaders, "referer")
         if not referer:
             return
-        indices = self.index.by_url.get(referer) or self.index.by_url.get(referer.rstrip("/")) or []
+        key = har.normalize_url(referer)
+        indices = self.index.by_url.get(key) or self.index.by_url.get(key.rstrip("/")) or []
         j = self.index.latest_before(indices, i)
         if j is not None:
             self._add(i, j, "referer", f"Referer: {referer[:100]}")

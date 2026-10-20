@@ -298,3 +298,78 @@ def test_subtree_export_rejects_a_bad_scope(client):
         f"/api/sessions/{meta['id']}/subtree.har", params={"target": 0, "scope": "wat"}
     )
     assert response.status_code == 422
+
+
+def test_diagnostics_identifies_build_file_and_result(client):
+    """The three things that can differ between two instances."""
+    meta = upload(client, "saml.har")
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+
+    body = client.get("/api/diagnostics", params={"target": target}).json()
+    assert len(body["build"]) == 12
+    row = next(r for r in body["sessions"] if r["id"] == meta["id"])
+    assert row["sourceSha"] == meta["sourceSha"]
+    assert len(row["sourceSha"]) == 16
+    assert row["entryCount"] == 11
+    assert row["target"]["spine"] >= 6
+    assert row["target"]["root"] == "credentials submitted"
+    assert "Agenda.aspx" in row["target"]["url"]
+
+
+def test_diagnostics_hash_distinguishes_two_captures(client):
+    """A different file is the most common reason two instances disagree."""
+    first = upload(client, "saml.har")
+    second = upload(client, "oauth.har")
+    rows = {r["id"]: r for r in client.get("/api/diagnostics").json()["sessions"]}
+    assert rows[first["id"]]["sourceSha"] != rows[second["id"]]["sourceSha"]
+
+
+def test_diagnostics_survives_an_out_of_range_target(client):
+    meta = upload(client, "plain.har")
+    body = client.get("/api/diagnostics", params={"target": 9999}).json()
+    row = next(r for r in body["sessions"] if r["id"] == meta["id"])
+    assert row["target"]["error"] == "out of range"
+
+
+def test_diagnostics_reports_what_the_analysis_actually_did(client):
+    """When two instances agree on the file but disagree on the result, these
+    counts say which part of the analysis differs."""
+    meta = upload(client, "saml.har")
+    body = client.get("/api/diagnostics").json()
+
+    assert body["python"]
+    assert body["config"]["tokenLookback"] > 0
+    row = next(r for r in body["sessions"] if r["id"] == meta["id"])
+    analysis = row["analysis"]
+    assert analysis["bodiesScanned"] > 0
+    assert analysis["bodyBytes"] > 0
+    assert analysis["authSeeds"], "the fixture contains a credential POST"
+    assert analysis["edgeKinds"]["token"] > 0
+    assert analysis["edgeKinds"]["cookie"] > 0
+
+
+def test_diagnostics_shows_a_body_scanning_regression(client, monkeypatch):
+    """The exact failure mode that hid auth flows shows up as a body count."""
+    meta = upload(client, "saml.har")
+    before = next(
+        r for r in client.get("/api/diagnostics").json()["sessions"]
+        if r["id"] == meta["id"]
+    )["analysis"]
+
+    from app import har, store
+
+    store._cache.clear()
+    monkeypatch.setattr(
+        har, "body_text",
+        lambda entry: "" if not har.TEXTUAL_MIME.search(
+            (entry.get("response", {}).get("content") or {}).get("mimeType") or ""
+        ) else (entry["response"]["content"].get("text") or ""),
+    )
+    after = next(
+        r for r in client.get("/api/diagnostics").json()["sessions"]
+        if r["id"] == meta["id"]
+    )["analysis"]
+
+    assert after["bodiesScanned"] < before["bodiesScanned"]
+    assert after["edgeKinds"].get("token", 0) < before["edgeKinds"]["token"]

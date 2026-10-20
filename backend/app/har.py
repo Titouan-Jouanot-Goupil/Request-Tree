@@ -35,6 +35,22 @@ _MIME_TO_TYPE = (
 )
 
 
+def normalize_url(url: str) -> str:
+    """Key for deciding whether two URLs address the same resource.
+
+    A trailing bare "?" means exactly what no query means, but it does not
+    survive a round trip through urlsplit/urlunsplit -- the split result records
+    an empty query, and the "?" cannot be reconstructed from it. Whether
+    ``urljoin`` preserves it has varied between Python versions, so comparing
+    raw URL strings made edge detection depend on the interpreter: the same
+    capture analysed under two Pythons produced different graphs. Compare
+    normalized forms instead.
+    """
+    while url and url[-1] in "?#":
+        url = url[:-1]
+    return url
+
+
 def header(headers: list[dict] | None, name: str) -> str | None:
     """First header matching ``name`` (case-insensitive)."""
     lowered = name.lower()
@@ -101,7 +117,7 @@ def redirect_target(entry: dict) -> str | None:
     if not location:
         return None
     try:
-        return urllib.parse.urljoin(entry["request"]["url"], location)
+        return normalize_url(urllib.parse.urljoin(entry["request"]["url"], location))
     except Exception:
         return None
 

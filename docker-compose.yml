@@ -18,11 +18,12 @@ services:
     environment:
       MAX_UPLOAD_MB: "256"
       SESSION_RETENTION_DAYS: "30"
-    deploy:
-      replicas: 1
-      restart_policy:
-        condition: any
-        delay: 5s
+    
+    # deploy:
+    #   replicas: 1
+    #   restart_policy:
+    #     condition: any
+    #     delay: 5s
 
 volumes:
   sessions:

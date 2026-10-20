@@ -12,7 +12,8 @@ from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import har, replay, search, store
+from . import har, replay, search, selftest, store
+from . import config as config_module
 from .config import BUILD_ID, DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
 from .graph import build_view
 from .models import HealthReport, SessionDetail, SessionMeta
@@ -24,6 +25,14 @@ log = logging.getLogger("request-tree")
 async def lifespan(_: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     log.info("request-tree build %s", BUILD_ID)
+    report = selftest.run()
+    if not report.get("ok"):
+        log.error(
+            "SELF-CHECK FAILED (%s) -- this build is analysing captures incorrectly, "
+            "which almost always means it was built from stale sources",
+            ", ".join(name for name, ok in report.get("checks", {}).items() if not ok)
+            or report.get("error", "unknown"),
+        )
     removed = store.sweep()
     if removed:
         log.info("retention sweep removed %d session(s)", removed)
@@ -43,7 +52,90 @@ app = FastAPI(
 
 @app.get("/api/health", response_model=HealthReport)
 def health() -> HealthReport:
-    return HealthReport(status="ok", sessions=len(store.list_sessions()), build=BUILD_ID)
+    report = selftest.run()
+    return HealthReport(
+        status="ok",
+        sessions=len(store.list_sessions()),
+        build=BUILD_ID,
+        selfTestOk=bool(report.get("ok")),
+        failedChecks=[name for name, ok in report.get("checks", {}).items() if not ok],
+    )
+
+
+@app.get("/api/diagnostics")
+def diagnostics(target: int | None = None) -> dict:
+    """Everything needed to compare two instances that disagree.
+
+    Run it against both and diff the output: a differing ``build`` means one is
+    not running the code you think it is; a differing ``sourceSha`` means they
+    are analysing different files; the same values with different ``spine``
+    means a genuine bug worth reporting.
+    """
+    report = []
+    checks = selftest.run()
+    for meta in store.list_sessions():
+        row = {
+            "id": meta["id"],
+            "name": meta["name"],
+            "entryCount": meta["entryCount"],
+            "sourceSha": store.source_sha(meta["id"]),
+            "signals": meta.get("signals", {}),
+        }
+        try:
+            graph = store.load_graph(meta["id"])
+            # What the engine actually saw and built. If two instances agree on
+            # the file but disagree on these, the difference is in the analysis,
+            # not the upload -- and the counts say which part of it.
+            kinds: dict[str, int] = {}
+            for parents in graph.parents.values():
+                for edges in parents.values():
+                    for edge in edges:
+                        kinds[edge.kind] = kinds.get(edge.kind, 0) + 1
+            row["analysis"] = {
+                "bodiesScanned": sum(1 for b in graph.index.bodies if b),
+                "bodyBytes": sum(len(b) for b in graph.index.bodies),
+                "cookieSetters": len(graph.index.cookie_setters),
+                "authSeeds": sorted(s.index for s in graph.seeds if s.is_auth),
+                "edgeKinds": dict(sorted(kinds.items())),
+            }
+        except Exception as exc:
+            row["analysis"] = {"error": str(exc)}
+
+        if target is not None:
+            try:
+                graph = store.load_graph(meta["id"])
+                if 0 <= target < len(graph.entries):
+                    spine, label = graph.spine(target)
+                    row["target"] = {
+                        "index": target,
+                        "url": graph.entries[target].url,
+                        "spine": len(spine),
+                        "required": len(graph.required_set(spine)),
+                        "ancestors": len(graph.ancestors(target)),
+                        "root": label,
+                        "startsAt": graph.entries[spine[0]].url if spine else None,
+                    }
+                else:
+                    row["target"] = {"index": target, "error": "out of range"}
+            except Exception as exc:  # a broken session must not hide the rest
+                row["target"] = {"index": target, "error": str(exc)}
+        report.append(row)
+    import platform
+    import sys
+
+    return {
+        "build": BUILD_ID,
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "config": {
+            "tokenLookback": config_module.TOKEN_LOOKBACK,
+            "maxBodyScan": config_module.MAX_BODY_SCAN,
+            "bodyPreviewKb": config_module.BODY_PREVIEW_KB,
+            "maxUploadMb": MAX_UPLOAD_MB,
+        },
+        "selfTest": checks,
+        "sessions": report,
+    }
 
 
 @app.get("/api/sessions", response_model=list[SessionMeta])

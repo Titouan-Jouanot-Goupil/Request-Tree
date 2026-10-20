@@ -34,11 +34,28 @@ of port 8080.
 
 ### Checking which build you are running
 
-The header shows a build fingerprint, and `/api/health` reports the same one:
+Every instance checks itself on startup and on `/api/health`: it analyses a tiny
+capture it carries internally and reports whether the answers match what current
+code gives. A stale image fails that check, says so in a red banner in the UI,
+and logs an error on startup.
 
 ```bash
 curl -s localhost:8080/api/health
+# {"status":"ok","sessions":1,"build":"eace5a4f2406","selfTestOk":true,"failedChecks":[]}
 ```
+
+`selfTestOk: false` means the container is running older code than you think,
+whatever its fingerprint says. For a side-by-side comparison of two instances:
+
+```bash
+curl -s "localhost:8080/api/diagnostics?target=305"
+```
+
+That reports the build, the self-check, and for every stored capture its name,
+entry count, a hash of the uploaded bytes, and the chain it produces for that
+target. Diffing the output of two instances is decisive: a different `build`
+means different code, a different `sourceSha` means they are analysing different
+files, and identical values with different `spine` lengths would be a real bug.
 
 It is a hash of the server sources plus the built bundle, so it changes whenever
 either does. If it does not change after a rebuild, the container is not running
@@ -205,6 +222,19 @@ is fixed — in a single-column chain there is nowhere left to move a label to,
 and it ends up drawn over a node card. `backend/tests/test_layout.py` asserts no
 label overlaps another label or a node, for every target and every filter
 combination.
+
+### URLs are compared normalized, not as raw strings
+
+A trailing bare `?` means exactly what no query means, but it does not survive a
+round trip through `urlsplit`/`urlunsplit` — the split records an empty query and
+the `?` cannot be rebuilt from it. Whether `urljoin` preserves it has varied
+between Python releases, so comparing raw URL strings made the graph depend on
+the interpreter: this capture, which contains four requests whose URL ends in a
+bare `?`, lost its `302 → Default.aspx?` edge under Python 3.12 and kept it
+under 3.14, and with it an entire authentication flow. All URL comparison and
+indexing now goes through `har.normalize_url`, and
+`backend/tests/test_url_matching.py` runs the analysis under both `urljoin`
+behaviours and asserts the two graphs are identical.
 
 ### The chain follows the sign-in, not just the strongest edge
 

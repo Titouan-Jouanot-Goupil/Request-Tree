@@ -13,6 +13,7 @@ the container, and sessions survive a restart because they live on the volume.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import re
 import shutil
@@ -107,6 +108,9 @@ def create(raw: bytes, filename: str) -> dict:
         "id": session_id,
         "name": filename,
         "uploadedAt": time.time(),
+        # Fingerprint of the bytes uploaded. Two instances showing different
+        # results for "the same" capture are usually not running the same file.
+        "sourceSha": hashlib.sha256(raw).hexdigest()[:16],
         "entryCount": len(entries),
         "hosts": sorted(hosts.items(), key=lambda kv: -kv[1]),
         "durationMs": max((e.offsetMs + e.timeMs for e in entries), default=0),
@@ -188,6 +192,18 @@ def load_graph(session_id: str) -> DependencyGraph:
     graph = DependencyGraph(parsed, raw_entries)
     _cache_put(session_id, graph)
     return graph
+
+
+def source_sha(session_id: str) -> str:
+    """Hash of the uploaded bytes, computed on demand for older sessions."""
+    stored = meta(session_id).get("sourceSha")
+    if stored:
+        return stored
+    path = _dir(session_id) / "raw.har.gz"
+    if not path.exists():
+        return ""
+    with gzip.open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()[:16]
 
 
 def raw_log(session_id: str) -> dict:

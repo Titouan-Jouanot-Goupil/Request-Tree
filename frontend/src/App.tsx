@@ -25,6 +25,7 @@ export default function App() {
   // What the active search is looking for, so every pane can highlight it.
   const [needles, setNeedles] = useState<string[]>([]);
   const [build, setBuild] = useState<string | null>(null);
+  const [stale, setStale] = useState<string[] | null>(null);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
   const [includeStatic, setIncludeStatic] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -44,7 +45,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    api.health().then((h) => setBuild(h.build)).catch(() => setBuild(null));
+    api
+      .health()
+      .then((h) => {
+        setBuild(h.build);
+        setStale(h.selfTestOk ? null : h.failedChecks);
+      })
+      .catch(() => setBuild(null));
   }, []);
 
   // The searchable fields are served by the API so the help stays truthful.
@@ -203,6 +210,15 @@ export default function App() {
           {meta.entryCount} requests · {meta.hosts.length} hosts
           {meta.creator ? ` · ${meta.creator} ${meta.creatorVersion ?? ""}` : ""}
           {meta.seeds.length > 0 ? ` · ${meta.seeds.length} auth step(s) detected` : ""}
+          {meta.sourceSha && (
+            <span
+              className="build"
+              title="Hash of the uploaded file. Compare it with another instance that disagrees about this capture."
+            >
+              {" "}
+              · file {meta.sourceSha}
+            </span>
+          )}
           {build && (
             <span className="build" title="Fingerprint of the running server and bundle">
               {" "}
@@ -212,6 +228,14 @@ export default function App() {
         </div>
       </header>
 
+      {stale && (
+        <div className="banner error">
+          <strong>This server is running outdated code.</strong> It fails its own analysis
+          check ({stale.join(", ")}), so the trees and chains it produces will be wrong.
+          Rebuild it: <code>docker compose build --no-cache &amp;&amp; docker compose up</code>.
+          Build {build}.
+        </div>
+      )}
       {error && <div className="banner error">{error}</div>}
       {signalWarning && <div className="banner">{signalWarning}</div>}
 

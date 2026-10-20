@@ -404,10 +404,23 @@ function Running() {
       </p>
       <h3>Which build am I running?</h3>
       <p>
-        The fingerprint in the header is a hash of the server sources and the built frontend
-        bundle, so it changes whenever either does. The API reports the same value:
+        Every instance analyses a small capture it carries internally and checks the answers
+        against what current code gives. If that fails you get a red banner at the top of this
+        page, an error in the startup log, and <code>selfTestOk: false</code> here:
       </p>
       <pre className="snippet">curl -s localhost:8080/api/health</pre>
+      <p>
+        The fingerprint beside it is a hash of the server sources and the built bundle, so it
+        changes whenever either does. To compare two instances that disagree about the same
+        capture:
+      </p>
+      <pre className="snippet">curl -s "localhost:8080/api/diagnostics?target=305"</pre>
+      <p>
+        A different <code>build</code> means different code; a different <code>sourceSha</code>{" "}
+        means they are not analysing the same file at all. If those match and the trees still
+        differ, compare the <code>analysis</code> block — the body and edge counts say which
+        stage diverged.
+      </p>
       <p>
         If it does not change after a rebuild, the container is not running the image you just
         built. Force a clean one:

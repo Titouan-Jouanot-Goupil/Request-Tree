@@ -29,6 +29,9 @@ export interface SessionMeta {
   id: string;
   name: string;
   uploadedAt: number;
+  /** Hash of the uploaded bytes. Two instances showing different results for
+   *  "the same" capture are usually not holding the same file. */
+  sourceSha?: string;
   entryCount: number;
   hosts: [string, number][];
   durationMs: number;
@@ -189,6 +192,8 @@ export interface SearchResult {
 export interface Health {
   status: string;
   sessions: number;
+  selfTestOk: boolean;
+  failedChecks: string[];
   /** Fingerprint of the running server + bundle, shown in the header so a
    *  stale container or cached page is obvious instead of mysterious. */
   build: string;

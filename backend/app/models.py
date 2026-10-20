@@ -11,6 +11,8 @@ class SessionMeta(BaseModel):
     id: str
     name: str
     uploadedAt: float
+    #: Hash of the uploaded bytes; see /api/diagnostics.
+    sourceSha: str = ""
     entryCount: int
     hosts: list[Any] = []
     durationMs: float = 0
@@ -33,3 +35,7 @@ class HealthReport(BaseModel):
     sessions: int
     #: Fingerprint of the running code; see config.build_id().
     build: str
+    #: False when this instance fails its own analysis check -- in practice,
+    #: when it is running code older than it should be. See app/selftest.py.
+    selfTestOk: bool = True
+    failedChecks: list[str] = []

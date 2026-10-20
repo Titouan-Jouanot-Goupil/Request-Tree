@@ -135,9 +135,11 @@ class ResponseIndex:
                     if i not in self.cookie_setters_by_name[name]:
                         self.cookie_setters_by_name[name].append(i)
 
+        # Indexed on the normalized form so a trailing bare "?" cannot decide
+        # whether two references to the same resource are seen as equal.
         self.by_url: dict[str, list[int]] = collections.defaultdict(list)
         for i, e in enumerate(entries):
-            self.by_url[e.url].append(i)
+            self.by_url[har.normalize_url(e.url)].append(i)
 
     def emitted(self, index: int, value: str) -> str | None:
         """Where response ``index`` emitted ``value`` -- a header, a body, or nowhere."""
