@@ -588,9 +588,15 @@ def build_view(graph: DependencyGraph, target: int, mandatory_only: bool = False
             }
         )
 
+    root_seed = next((s for s in graph.seeds if s.index == spine_path[0]), None)
+
     return {
         "target": target,
         "spine": spine_path,
+        # Whether the chain actually starts at a sign-in. When it does not, the
+        # capture began from an already-authenticated session and no replay of
+        # it can authenticate itself.
+        "startsAtLogin": bool(root_seed and root_seed.is_auth),
         "labels": label_payload,
         "rootLabel": root_label,
         "steps": steps,

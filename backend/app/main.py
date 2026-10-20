@@ -216,7 +216,10 @@ def session_path_script(session_id: str, target: int = Query(..., ge=0)) -> str:
     if not 0 <= target < len(graph.entries):
         raise HTTPException(404, "unknown target entry")
     spine, _ = graph.spine(target)
-    return replay.as_curl_script(graph, spine, target)
+    # Run the chain together with everything it mandatorily depends on, so the
+    # tokens a step needs are actually produced by a step the script performs.
+    steps = sorted(graph.required_set(spine))
+    return replay.as_curl_script(graph, steps, target, chain=spine)
 
 
 # ------------------------------------------------------------- static frontend

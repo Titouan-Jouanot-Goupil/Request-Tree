@@ -626,3 +626,12 @@ pre.body mark.hit { scroll-margin: 60px; }
   color: #f0c674;
 }
 .body-hit.none { color: var(--text-faint); }
+
+.chain-warning {
+  margin: 0 0 14px;
+  border-radius: 7px;
+  border: 1px solid #5c4a16;
+  background: #2a2112;
+  line-height: 1.55;
+  max-width: 82ch;
+}

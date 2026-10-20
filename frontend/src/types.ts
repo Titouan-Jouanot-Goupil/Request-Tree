@@ -126,6 +126,7 @@ export interface GraphView {
   target: number;
   spine: number[];
   rootLabel: string;
+  startsAtLogin: boolean;
   steps: Step[];
   requiredSet: number[];
   ancestors: number[];

@@ -125,6 +125,43 @@ class _Bindings:
         return f'"{body}"'
 
 
+_PRELUDE = r'''
+DIVERGED=0
+
+# Compare what a step returned with what the capture recorded. A replay that has
+# lost its session typically answers with a redirect to the identity provider,
+# or a 200 carrying a login page -- either way the values the next step needs
+# are not there. Saying so at the step where it happened is far more useful than
+# a pile of extraction warnings further down.
+check() {
+  local n="$1" expected="$2" what="$3" got=""
+  got=$(cat "$WORK/step${n}.code" 2>/dev/null || true)
+  : "${got:=000}"
+  if [ "$got" = "$expected" ]; then
+    printf 'step %s: HTTP %-3s %s\n' "$n" "$got" "$what"
+  else
+    printf 'step %s: HTTP %-3s %s   <-- the capture had %s\n' "$n" "$got" "$what" "$expected" >&2
+    DIVERGED=1
+  fi
+}
+'''
+
+_EPILOGUE = r'''
+if [ "$DIVERGED" = 1 ]; then
+  cat >&2 <<'NOTE'
+
+Some steps did not return what the capture recorded, so this replay has diverged
+from it. The usual causes, in order of likelihood:
+  * the session was never established -- check the note at the top of this script
+  * a ticket or token has expired and the server rejected it
+  * the server treats curl differently from a browser (User-Agent, TLS, or a
+    header this script does not replay)
+The responses are saved under the directory printed above; comparing one against
+the same step in the capture usually makes it obvious which it was.
+NOTE
+fi
+'''
+
 _GRAB = r'''
 # Pull a value out of a saved response. Tries the three shapes these values
 # actually take: a query parameter on a redirect, an HTML form field, and a JSON
@@ -153,6 +190,9 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
     """curl flags for one request, one per list item."""
     flags = [
         "-sS",
+        # Without this a gzipped response reaches the extractor as binary.
+        "--compressed",
+        "-w '%{http_code}'",
         f'-D "$WORK/step{step:02d}.headers"',
         f'-o "$WORK/step{step:02d}.body"',
         '-b "$JAR"',
@@ -177,9 +217,25 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
     return flags
 
 
-def as_curl_script(graph: DependencyGraph, spine: list[int], target: int) -> str:
-    bindings = _Bindings(graph, spine)
+def as_curl_script(
+    graph: DependencyGraph,
+    steps: list[int],
+    target: int,
+    chain: list[int] | None = None,
+) -> str:
+    """``steps`` is what the script runs, in capture order.
+
+    That is the chain *plus* everything it mandatorily depends on, not the chain
+    alone: a step often needs a token minted by a request that is not itself a
+    step -- the page carrying the CSRF field, say -- and leaving it out means
+    the script cannot extract that value and silently replays a stale one.
+    """
+    chain_set = set(chain if chain is not None else steps)
+    bindings = _Bindings(graph, steps)
     dynamic = sum(len(v) for v in bindings.extractions.values())
+
+    on_steps = set(steps)
+    login = [s for s in graph.seeds if s.index in on_steps and s.is_auth]
 
     lines = [
         "#!/usr/bin/env bash",
@@ -187,34 +243,70 @@ def as_curl_script(graph: DependencyGraph, spine: list[int], target: int) -> str
         f"#   {graph.entries[target].url}",
         "#",
         "# Replay order matters: each step depends on cookies or tokens produced by",
-        "# the one before it. Cookies are carried automatically in a shared jar.",
+        "# an earlier one. Cookies are carried automatically in a shared jar.",
     ]
+    extra = len(steps) - len(chain_set)
+    if extra > 0:
+        lines.append(
+            f"# {len(chain_set)} of these are the chain itself; the other {extra} are "
+            "requests it"
+        )
+        lines.append("# depends on -- they set a cookie or mint a token a step below reuses.")
+
+    if not login and len(steps) > 1:
+        # Without this the first sign of trouble is a pile of extraction
+        # warnings several steps later, which says nothing about the cause.
+        lines += [
+            "#",
+            "# ---------------------------------------------------------------------",
+            "# WARNING: this chain contains no login.",
+            "#",
+            "# It begins from a session that was already authenticated when the",
+            "# capture was taken, so there is nothing here that can authenticate a",
+            "# fresh run. Expect the server to redirect to its login page and every",
+            "# value below to fail to re-extract.",
+            "#",
+            "# To get a chain that replays, capture the login itself: clear cookies",
+            "# for the site first, then record from the sign-in page onwards.",
+            "# ---------------------------------------------------------------------",
+        ]
+
     if dynamic:
         lines += [
+            "#",
             f"# {dynamic} value(s) are re-extracted from each live response and passed on",
             "# in shell variables, so tickets and tokens are the ones the server just",
             "# issued rather than the stale ones from the capture.",
         ]
     else:
         lines.append("# No value in this chain could be traced to an earlier step's response.")
+
     lines += [
         "",
-        "set -euo pipefail",
+        # Deliberately not -e: a failing step should be reported and the run
+        # continue, so you can see how far the chain actually gets.
+        "set -uo pipefail",
         'JAR="$(mktemp)"',
         'WORK="$(mktemp -d)"',
-        "echo \"cookie jar: $JAR\"",
-        "echo \"responses:  $WORK\"",
-        _GRAB,
+        'echo "cookie jar: $JAR"',
+        'echo "responses:  $WORK"',
     ]
+    if not login and len(steps) > 1:
+        lines += [
+            'echo >&2',
+            'echo "WARNING: this chain contains no login; see the note at the top of this script." >&2',
+            'echo >&2',
+        ]
+    lines += [_PRELUDE, _GRAB]
 
-    for step, node in enumerate(spine):
+    for step, node in enumerate(steps):
         entry = graph.entries[node]
         human = step + 1
+        role = "" if node in chain_set else "  (dependency, not a step of the chain)"
 
-        lines.append(f"# --- step {human}/{len(spine)}: {entry.method} {entry.path}")
-        if step + 1 < len(spine):
-            following = spine[step + 1]
-            for edge in graph.edges_of(following).get(node, [])[:4]:
+        lines.append(f"# --- step {human}/{len(steps)}: {entry.method} {entry.path}{role}")
+        for later in steps[step + 1 :]:
+            for edge in graph.edges_of(later).get(node, [])[:4]:
                 lines.append(f"#     provides: {edge.why}")
         if entry.aborted:
             lines.append("#     NOTE: incompletely captured (status 0) in the original export")
@@ -226,7 +318,13 @@ def as_curl_script(graph: DependencyGraph, spine: list[int], target: int) -> str
         flags = _flags(entry, bindings, human)
         lines.append("curl \\")
         lines.extend(f"  {flag} \\" for flag in flags[:-1])
-        lines.append(f"  {flags[-1]}")
+        lines.append(
+            f'  {flags[-1]} > "$WORK/step{human:02d}.code" '
+            f"|| printf 'step {human:02d}: curl failed (exit %s)\\n' \"$?\" >&2"
+        )
+        expected = entry.status if entry.status else "000"
+        label = f"{entry.method} {entry.path}"
+        lines.append(f"check {human:02d} {expected} {shlex.quote(label)}")
 
         for variable, name, source, fallback in bindings.extractions.get(step, []):
             lines.append(
@@ -236,6 +334,7 @@ def as_curl_script(graph: DependencyGraph, spine: list[int], target: int) -> str
             lines.append(f'echo "  {variable}=${{{variable}}}"')
         lines.append("")
 
+    lines.append(_EPILOGUE)
     return "\n".join(lines)
 
 

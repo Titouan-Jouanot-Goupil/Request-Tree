@@ -357,10 +357,13 @@ function Exports() {
 
       <h3>Copy as curl script / Download .sh</h3>
       <p>
-        The chain as ordered <code>curl</code> calls sharing a cookie jar. Values that an earlier
-        step produces are <strong>re-extracted from the live response</strong> and passed on in
-        shell variables, so a ticket or a CSRF token is whatever the server just issued rather
-        than the stale one from the capture:
+        The chain as ordered <code>curl</code> calls sharing a cookie jar. It runs the chain{" "}
+        <em>and</em> the requests the chain depends on, because a step often spends a token
+        minted by a request that is not itself a step — the page carrying the CSRF field, say.
+        Values that an earlier step produces are{" "}
+        <strong>re-extracted from the live response</strong> and passed on in shell variables, so
+        a ticket or a CSRF token is whatever the server just issued rather than the stale one
+        from the capture:
       </p>
       <pre className="snippet">
         {`TICKET="$(grab "$WORK/step01" ticket ST-414-…)"

@@ -84,16 +84,22 @@ def test_uploading_a_second_har_does_not_disturb_the_first(client):
         assert client.get(f"/api/sessions/{meta['id']}").json()["meta"]["entryCount"] == expected
 
 
-def test_curl_export_lists_the_chain_in_order(client):
+def test_curl_export_runs_the_chain_and_its_dependencies(client):
     meta = upload(client)
     detail = client.get(f"/api/sessions/{meta['id']}").json()
     target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
     script = client.get(f"/api/sessions/{meta['id']}/path.sh", params={"target": target}).text
+    graph = client.get(
+        f"/api/sessions/{meta['id']}/graph", params={"target": target}
+    ).json()
+
     assert script.startswith("#!/usr/bin/env bash")
     assert "cas/login" in script and "Agenda.aspx" in script
-    assert script.count("curl") == len(
-        client.get(f"/api/sessions/{meta['id']}/graph", params={"target": target}).json()["spine"]
-    )
+    # One curl invocation per required request, so every token a step spends is
+    # produced by a request the script actually performs.
+    assert script.count("\ncurl \\\n") == len(graph["requiredSet"])
+    for step in range(1, len(graph["requiredSet"]) + 1):
+        assert f"--- step {step}/" in script
 
 
 # ------------------------------------------------------------ degraded captures

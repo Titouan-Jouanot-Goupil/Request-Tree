@@ -124,12 +124,17 @@ def test_substituted_strings_are_shell_safe(load):
     """Values live inside double quotes once a variable is interpolated, so any
     other metacharacter in the same string has to be escaped."""
     script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
-    for line in script.splitlines():
-        if "${" in line and line.strip().startswith(("-H ", "--data-urlencode ", '"')):
-            body = line.strip()
-            # every unescaped $ must be the start of one of our ${VAR} expansions
-            for match in re.finditer(r"(?<!\\)\$(?!\{[A-Z0-9_]+\})", body):
-                pytest.fail(f"unescaped $ in {body!r} at {match.start()}")
+    for raw in script.splitlines():
+        line = raw.strip()
+        if not line.startswith(("-H ", "--data-urlencode ", '"http')):
+            continue
+        # Only the quoted argument matters; the URL line also carries the
+        # redirection that saves the status code, with its own $WORK and $?.
+        argument = line.split(' > "$WORK')[0].rstrip(" \\")
+        if "${" not in argument:
+            continue
+        for match in re.finditer(r"(?<!\\)\$(?!\{[A-Z0-9_]+\})", argument):
+            pytest.fail(f"unescaped $ in {argument!r} at {match.start()}")
 
 
 def test_steps_save_their_responses_for_extraction(load):

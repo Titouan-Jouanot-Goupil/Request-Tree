@@ -112,6 +112,21 @@ export default function CriticalPath({
         </p>
       )}
 
+      {!single && !view.startsAtLogin && (
+        <div className="banner compact chain-warning">
+          <div>
+            <strong>This chain does not include a login.</strong> It starts from a session
+            that was already signed in when the capture was taken, so a replay of it has no
+            way to authenticate itself — the server will redirect to its login page and the
+            values below will not be re-extractable. To get a chain that replays, clear the
+            site's cookies and capture the sign-in too.{" "}
+            <button className="link" onClick={() => onExplain("capturing")}>
+              How to capture a good .har
+            </button>
+          </div>
+        </div>
+      )}
+
       {!single && (
         <>
           <div className="chain-actions">
@@ -143,6 +158,8 @@ export default function CriticalPath({
           </div>
 
           <p className="muted script-note">
+            The script runs the chain together with the requests it depends on, so every
+            value a step spends is produced by a step the script performs.{" "}
             {dynamicValues > 0 ? (
               <>
                 The script re-extracts {dynamicValues} value

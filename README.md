@@ -120,10 +120,16 @@ TICKET="$(grab "$WORK/step01" ticket ST-414-…)"
 curl … "https://idp.example/Authn/External?ticket=${TICKET}"
 ```
 
-Each step saves its response under `$WORK` for inspection. If a value can't be
-re-extracted the script falls back to the captured one and warns, naming the
-step. Values minted by a request outside the chain are left as captured, with a
-comment saying which request produced them.
+The script runs the chain **and the requests it depends on**: a step often spends
+a token minted by a request that isn't itself a step, and leaving it out means
+the value can't be re-extracted. Each step saves its response under `$WORK` and
+checks its status against the captured one, reporting divergence at the step
+where it happens.
+
+**If the chain contains no login, the script says so at the top and refuses to
+pretend.** A capture taken while already signed in has nothing in it that can
+authenticate a fresh run, so every extraction will fall back to a stale value.
+The fix is in the capture: clear the site's cookies and record the sign-in too.
 
 If *Copy* is refused, the browser is blocking clipboard access because the page
 isn't on `https` or `localhost`; the button falls back to a legacy copy, and
