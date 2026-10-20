@@ -146,3 +146,19 @@ export interface EntryDetail extends SlimEntry {
   dependsOn: GraphEdge[];
   dependents: GraphEdge[];
 }
+
+export interface SearchField {
+  name: string;
+  help: string;
+}
+
+export interface SearchTerm {
+  field: string;
+  value: string;
+  negated: boolean;
+}
+
+export interface SearchResult {
+  ids: number[];
+  terms: SearchTerm[];
+}

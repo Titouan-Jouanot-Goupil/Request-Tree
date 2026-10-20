@@ -6,10 +6,19 @@ interface Props {
   entries: SlimEntry[];
   sessionId: string;
   scriptUrl: string;
+  chainHarUrl: string;
+  treeHarUrl: string;
   onSelect: (id: number) => void;
 }
 
-export default function CriticalPath({ view, entries, scriptUrl, onSelect }: Props) {
+export default function CriticalPath({
+  view,
+  entries,
+  scriptUrl,
+  chainHarUrl,
+  treeHarUrl,
+  onSelect,
+}: Props) {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const offSpine = view.requiredSet.filter((id) => !view.spine.includes(id));
   const single = view.spine.length <= 1;
@@ -48,6 +57,18 @@ export default function CriticalPath({ view, entries, scriptUrl, onSelect }: Pro
           <button onClick={copyScript}>Copy as curl script</button>
           <a href={scriptUrl} download={`request-tree-${view.target}.sh`}>
             <button>Download .sh</button>
+          </a>
+          {/* Exported HARs reopen here, in the browser's network panel, or in any
+              other HAR viewer -- the entries are the originals, untouched. */}
+          <a href={chainHarUrl}>
+            <button title="Just these steps, as a .har">
+              Export chain .har <span className="count">{view.spine.length}</span>
+            </button>
+          </a>
+          <a href={treeHarUrl}>
+            <button title="Every request the target depends on, as a .har">
+              Export tree .har <span className="count">{view.stats.shown}</span>
+            </button>
           </a>
         </div>
       )}

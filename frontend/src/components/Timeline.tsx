@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { GraphView, SlimEntry } from "../types";
+import { api } from "../api";
+import type { GraphView, SearchField, SlimEntry } from "../types";
 import { formatBytes, statusClass } from "../format";
 
 const ROW_HEIGHT = 26;
 const OVERSCAN = 12;
+const SEARCH_DEBOUNCE_MS = 220;
 
 interface Props {
+  sessionId: string;
   entries: SlimEntry[];
   view: GraphView | null;
   selected: number | null;
   onSelect: (id: number) => void;
   durationMs: number;
+  fields: SearchField[];
 }
 
 const TYPE_GROUPS: Record<string, string[]> = {
@@ -22,14 +26,80 @@ const TYPE_GROUPS: Record<string, string[]> = {
   Images: ["image", "font", "media"],
 };
 
-export default function Timeline({ entries, view, selected, onSelect, durationMs }: Props) {
+const FIELD_SHAPED = /^-?[A-Za-z][\w-]*:/;
+
+/** True once any term looks like `field:value`, whether or not the field is one
+ *  we know. An unknown field is routed to the API too, so a typo comes back as
+ *  "unknown field 'cookie-valu'" instead of silently matching nothing. Plain
+ *  text keeps filtering on the URL locally, which stays instant as you type. */
+function usesFields(query: string): boolean {
+  return query
+    .split(/\s+/)
+    .filter(Boolean)
+    .some((token) => FIELD_SHAPED.test(token) && !token.includes("//"));
+}
+
+export default function Timeline({
+  sessionId,
+  entries,
+  view,
+  selected,
+  onSelect,
+  durationMs,
+  fields,
+}: Props) {
   const [query, setQuery] = useState("");
   const [host, setHost] = useState("");
   const [typeGroup, setTypeGroup] = useState("All types");
   const [onlyRelevant, setOnlyRelevant] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
+
+  const [matchedIds, setMatchedIds] = useState<Set<number> | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
+
+  const serverSide = useMemo(() => usesFields(query), [query]);
+
+  // Field queries reach into headers, cookies and bodies, so they are resolved
+  // by the API; debounced so typing does not fire a request per keystroke.
+  useEffect(() => {
+    if (!serverSide) {
+      setMatchedIds(null);
+      setSearchError(null);
+      setSearching(false);
+      return;
+    }
+    let active = true;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      api
+        .search(sessionId, query)
+        .then((result) => {
+          if (!active) return;
+          setMatchedIds(new Set(result.ids));
+          setSearchError(null);
+        })
+        .catch((cause: Error) => {
+          if (!active) return;
+          setMatchedIds(new Set());
+          setSearchError(cause.message);
+        })
+        .finally(() => active && setSearching(false));
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [sessionId, query, serverSide]);
+
+  // A new capture must not inherit the previous one's matches.
+  useEffect(() => {
+    setMatchedIds(null);
+    setSearchError(null);
+  }, [sessionId]);
 
   const hosts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -49,13 +119,17 @@ export default function Timeline({ entries, view, selected, onSelect, durationMs
     const needle = query.trim().toLowerCase();
     const types = TYPE_GROUPS[typeGroup] ?? [];
     return entries.filter((entry) => {
-      if (needle && !entry.url.toLowerCase().includes(needle)) return false;
+      if (matchedIds) {
+        if (!matchedIds.has(entry.id)) return false;
+      } else if (needle && !entry.url.toLowerCase().includes(needle)) {
+        return false;
+      }
       if (host && entry.host !== host) return false;
       if (types.length && !types.includes(entry.resourceType)) return false;
       if (onlyRelevant && view && !ancestors.has(entry.id)) return false;
       return true;
     });
-  }, [entries, query, host, typeGroup, onlyRelevant, view, ancestors]);
+  }, [entries, query, matchedIds, host, typeGroup, onlyRelevant, view, ancestors]);
 
   // Keep the selected request visible when it is chosen from the tree or chain.
   useEffect(() => {
@@ -88,10 +162,19 @@ export default function Timeline({ entries, view, selected, onSelect, durationMs
       <div className="toolbar">
         <input
           type="search"
-          placeholder={`Filter ${entries.length} requests…`}
+          className={searchError ? "invalid" : ""}
+          placeholder={`Filter ${entries.length} requests — url, or cookie-value:…`}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
+          spellCheck={false}
         />
+        <button
+          className={showHelp ? "active" : ""}
+          onClick={() => setShowHelp((open) => !open)}
+          title="Which fields can be searched"
+        >
+          ?
+        </button>
         <select value={host} onChange={(event) => setHost(event.target.value)}>
           <option value="">All hosts</option>
           {hosts.map(([name, count]) => (
@@ -118,13 +201,50 @@ export default function Timeline({ entries, view, selected, onSelect, durationMs
         </label>
       </div>
 
+      {searchError && <div className="banner error compact">{searchError}</div>}
+
+      {showHelp && (
+        <div className="search-help">
+          <p>
+            Plain text matches the URL. Prefix a term with a field to look elsewhere,
+            combine terms to narrow (they are ANDed), and prefix <code>-</code> to
+            exclude. Quote values containing spaces.
+          </p>
+          <div className="examples">
+            {[
+              "cookie-value:1mr0vx2gld",
+              "body-field:SAMLResponse",
+              "set-cookie:session",
+              "status:3xx method:POST",
+              "-host:cdn.example.com",
+            ].map((example) => (
+              <button key={example} className="chip" onClick={() => setQuery(example)}>
+                {example}
+              </button>
+            ))}
+          </div>
+          <table className="kv">
+            <tbody>
+              {fields.map((field) => (
+                <tr key={field.name}>
+                  <td className="k">{field.name}:</td>
+                  <td className="v">{field.help}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div
         className="timeline-scroll"
         ref={scroller}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
       >
         {rows.length === 0 ? (
-          <div className="empty-note">No request matches these filters.</div>
+          <div className="empty-note">
+            {searching ? "Searching…" : "No request matches these filters."}
+          </div>
         ) : (
           <div className="timeline-rows" style={{ height: rows.length * ROW_HEIGHT }}>
             {rows.slice(first, last).map((entry, offset) => {
@@ -194,9 +314,11 @@ export default function Timeline({ entries, view, selected, onSelect, durationMs
           reachable
         </span>
         <span style={{ marginLeft: "auto" }}>
-          {rows.length === entries.length
-            ? `${entries.length} requests`
-            : `${rows.length} of ${entries.length}`}
+          {searching
+            ? "searching…"
+            : rows.length === entries.length
+              ? `${entries.length} requests`
+              : `${rows.length} of ${entries.length}`}
         </span>
       </div>
     </>

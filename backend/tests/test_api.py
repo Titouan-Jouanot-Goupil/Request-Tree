@@ -175,3 +175,86 @@ def test_retention_sweep_drops_old_sessions(client, monkeypatch, tmp_path):
     assert store.sweep() == 1
     assert store.list_sessions() == []
     _ = config
+
+
+# ------------------------------------------------------------ search & export
+
+
+def test_search_endpoint_filters_by_field(client):
+    meta = upload(client, "saml.har")
+    body = client.get(
+        f"/api/sessions/{meta['id']}/search", params={"q": "body-field:SAMLResponse"}
+    ).json()
+    assert len(body["ids"]) == 1
+    assert body["terms"] == [
+        {"field": "body-field", "value": "samlresponse", "negated": False}
+    ]
+
+
+def test_search_endpoint_reports_unknown_fields(client):
+    meta = upload(client, "saml.har")
+    response = client.get(
+        f"/api/sessions/{meta['id']}/search", params={"q": "nope:1"}
+    )
+    assert response.status_code == 400
+    assert "unknown field" in response.json()["detail"]
+
+
+def test_search_fields_are_documented(client):
+    fields = client.get("/api/search/fields").json()["fields"]
+    names = {field["name"] for field in fields}
+    assert {"cookie-value", "body-field", "set-cookie", "status"} <= names
+    assert all(field["help"] for field in fields)
+
+
+def test_subtree_har_export_scopes(client):
+    meta = upload(client, "saml.har")
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    graph = client.get(
+        f"/api/sessions/{meta['id']}/graph", params={"target": target}
+    ).json()
+
+    sizes = {}
+    for scope in ("chain", "required", "tree"):
+        response = client.get(
+            f"/api/sessions/{meta['id']}/subtree.har",
+            params={"target": target, "scope": scope},
+        )
+        assert response.status_code == 200
+        assert "attachment" in response.headers["content-disposition"]
+        assert ".har" in response.headers["content-disposition"]
+        log = response.json()["log"]
+        sizes[scope] = len(log["entries"])
+        assert log["creator"]["name"] == "request-tree"
+
+    assert sizes["chain"] == len(graph["spine"])
+    assert sizes["required"] == len(graph["requiredSet"])
+    assert sizes["chain"] <= sizes["required"] <= sizes["tree"]
+
+
+def test_exported_har_can_be_uploaded_back(client):
+    """A round trip is the real test that the export is a valid HAR."""
+    meta = upload(client, "saml.har")
+    detail = client.get(f"/api/sessions/{meta['id']}").json()
+    target = next(e["id"] for e in detail["entries"] if "Agenda.aspx" in e["url"])
+    exported = client.get(
+        f"/api/sessions/{meta['id']}/subtree.har",
+        params={"target": target, "scope": "required"},
+    ).content
+
+    again = upload(client, "subtree.har", exported)
+    redetail = client.get(f"/api/sessions/{again['id']}").json()
+    retarget = next(e["id"] for e in redetail["entries"] if "Agenda.aspx" in e["url"])
+    regraph = client.get(
+        f"/api/sessions/{again['id']}/graph", params={"target": retarget}
+    ).json()
+    assert regraph["rootLabel"] == "credentials submitted"
+
+
+def test_subtree_export_rejects_a_bad_scope(client):
+    meta = upload(client, "plain.har")
+    response = client.get(
+        f"/api/sessions/{meta['id']}/subtree.har", params={"target": 0, "scope": "wat"}
+    )
+    assert response.status_code == 422

@@ -9,10 +9,10 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import har, replay, store
+from . import har, replay, search, store
 from .config import DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
 from .graph import build_view
 from .models import HealthReport, SessionDetail, SessionMeta
@@ -139,6 +139,68 @@ def session_graph(
     if not 0 <= target < len(graph.entries):
         raise HTTPException(404, "unknown target entry")
     return build_view(graph, target, mandatory_only=mandatoryOnly, include_static=includeStatic)
+
+
+@app.get("/api/sessions/{session_id}/search")
+def session_search(session_id: str, q: str = "") -> dict:
+    """Entry ids matching a field-aware query. See app/search.py for the fields."""
+    try:
+        graph = store.load_graph(session_id)
+    except store.SessionNotFound:
+        raise HTTPException(404, "unknown session") from None
+    try:
+        ids, terms = search.search(graph.entries, graph.index.bodies, q)
+    except search.SearchError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ids": ids, "terms": [t.as_dict() for t in terms]}
+
+
+@app.get("/api/search/fields")
+def search_fields() -> dict:
+    """The queryable fields, so the UI can document itself."""
+    return {"fields": [{"name": n, "help": h} for n, h in search.FIELDS.items()]}
+
+
+@app.get("/api/sessions/{session_id}/subtree.har")
+def session_subtree_har(
+    session_id: str,
+    target: int = Query(..., ge=0),
+    mandatoryOnly: bool = False,
+    includeStatic: bool = True,
+    scope: str = Query("tree", pattern="^(tree|chain|required)$"),
+) -> JSONResponse:
+    """Export the selected request's dependencies as a standalone .har."""
+    try:
+        graph = store.load_graph(session_id)
+        log = store.raw_log(session_id)
+    except store.SessionNotFound:
+        raise HTTPException(404, "unknown session") from None
+    if not 0 <= target < len(graph.entries):
+        raise HTTPException(404, "unknown target entry")
+
+    view = build_view(graph, target, mandatory_only=mandatoryOnly, include_static=includeStatic)
+    ids = {
+        "tree": [node["id"] for node in view["nodes"]],
+        "chain": view["spine"],
+        "required": view["requiredSet"],
+    }[scope]
+    if target not in ids:
+        ids = [*ids, target]
+
+    label = {
+        "tree": "Every request the target depends on",
+        "chain": "The mandatory chain leading to the target",
+        "required": "The target's chain and everything it mandatorily depends on",
+    }[scope]
+    document = replay.as_har(log, ids, graph.entries[target].url, label)
+
+    entry = graph.entries[target]
+    stem = (entry.path.rsplit("/", 1)[-1] or entry.host or "subtree").replace('"', "")
+    filename = f"request-tree-{scope}-{target}-{stem}.har"
+    return JSONResponse(
+        document,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/sessions/{session_id}/path.sh", response_class=PlainTextResponse)

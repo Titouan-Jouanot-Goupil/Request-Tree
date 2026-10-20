@@ -62,6 +62,48 @@ node-local, so a second replica would not see the same captures.
 | `TOKEN_LOOKBACK` | `500` | how many requests back to search for a value's producer |
 | `DATA_DIR` | `/data` | where captures are stored |
 
+## Finding requests
+
+The filter box matches the URL. Prefix a term with a field to look anywhere else
+— terms are ANDed, matching is case-insensitive substring, `-` negates, and
+values with spaces can be quoted. The `?` button lists every field.
+
+```
+cookie-value:1mr0vx2gld      every request carrying that session cookie
+body-field:SAMLResponse      requests posting a SAML assertion
+set-cookie:shib_idp_session  the response that minted the IdP session
+status:3xx method:POST       redirecting form submissions
+-host:cdn.example.com        everything except the CDN
+```
+
+Fields: `url`, `host`, `path`, `method`, `status` (`404` or `3xx`), `type`,
+`mime`, `cookie[-name|-value]`, `set-cookie`, `header[-name|-value]`,
+`resp-header`, `query[-name|-value]`, `body`, `body-field`, `body-value`,
+`response-body`, and `text` for all of them at once.
+
+URL-only filtering happens in the browser and stays instant as you type; field
+queries reach into headers, cookies and bodies, so they are resolved by the API.
+
+## Exporting what you found
+
+- **Export chain .har** — just the numbered steps.
+- **Export tree .har** — the chain plus everything it mandatorily depends on.
+- **Export .har** on the Tree tab — whatever the tree currently shows, honouring
+  the *mandatory only* and *include assets* toggles.
+
+Entries are copied verbatim and kept in capture order, so an export reopens in
+this tool, in the browser's network panel, or in any other HAR viewer. Re-importing
+an export reproduces the same chain — there is a test for exactly that.
+
+There is also **Copy as curl script** / **Download .sh**, which emits the chain as
+ordered curl calls sharing a cookie jar.
+
+## Getting around
+
+Clicking a node in the tree selects it, which re-roots the whole view on that
+request. **← Back** (or `Alt+Left`) returns to the previous selection, so you can
+follow a dependency, look around, and come back.
+
 ## How it decides what is mandatory
 
 Nothing in the engine knows what CAS, SAML or OAuth are. It tracks **where each
@@ -144,12 +186,14 @@ backend/app/
   har.py          parsing and normalization (Firefox, Chrome, Charles, Fiddler…)
   provenance.py   what each request consumes and each response produces
   graph.py        edges, auth-seed detection, the chain, the required set, layout
+  search.py       field-aware filtering
   store.py        persistence on the volume
-  replay.py       export a chain as a curl script
+  replay.py       export a chain as a curl script or a .har
   main.py         FastAPI app, serves the API and the built frontend
 frontend/src/
-  components/Timeline.tsx      waterfall, windowed for large captures
-  components/RequestTree.tsx   the DAG, via React Flow
-  components/CriticalPath.tsx  the numbered chain with reasons — the main readout
-  components/Inspector.tsx     headers, cookies, params, body
+  components/Timeline.tsx       waterfall, windowed for large captures
+  components/RequestTree.tsx    the DAG, via React Flow; also places edge labels
+  components/ProvenanceEdge.tsx one edge and its label chip
+  components/CriticalPath.tsx   the numbered chain with reasons — the main readout
+  components/Inspector.tsx      headers, cookies, params, body
 ```

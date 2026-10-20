@@ -89,3 +89,34 @@ def as_curl_script(graph: DependencyGraph, spine: list[int], target: int) -> str
         lines.append("")
 
     return "\n".join(lines)
+
+
+def as_har(log: dict, ids: list[int], target_url: str, description: str) -> dict:
+    """A valid HAR containing only the selected requests, verbatim.
+
+    Entries keep their original JSON, so the export reopens in this tool, in the
+    browser's network panel, or in any other HAR viewer. Order is preserved:
+    a replayable subset has to stay in capture order.
+    """
+    entries = log.get("entries") or []
+    wanted = sorted(i for i in ids if 0 <= i < len(entries))
+    kept = [entries[i] for i in wanted]
+    pagerefs = {entry.get("pageref") for entry in kept}
+
+    return {
+        "log": {
+            "version": log.get("version", "1.2"),
+            "creator": {"name": "request-tree", "version": "1.0"},
+            "browser": log.get("browser"),
+            "pages": [
+                page
+                for page in (log.get("pages") or [])
+                if page.get("id") in pagerefs
+            ],
+            "entries": kept,
+            "comment": (
+                f"{description}\nTarget: {target_url}\n"
+                f"{len(kept)} of {len(entries)} requests from the original capture."
+            ),
+        }
+    }

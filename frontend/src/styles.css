@@ -387,3 +387,87 @@ pre.body {
 .legend { display: flex; flex-wrap: wrap; gap: 10px; padding: 7px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-dim); flex: none; }
 .legend span { display: flex; align-items: center; gap: 5px; }
 .legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+/* ------------------------------------------------------------ edge labels */
+
+/* Chips sit on the edge at a position the layout assigns per edge, so
+   converging edges do not stack their labels. Opaque so near-misses stay
+   readable, and inert so they never swallow a click meant for a node. */
+.edge-chip {
+  position: absolute;
+  pointer-events: none;
+  font: 600 9.5px/1 var(--mono);
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.edge-chip.on-spine { pointer-events: all; }
+.edge-chip.redirect { color: var(--kind-redirect); border-color: #1f4a4f; }
+.edge-chip.token { color: var(--kind-token); border-color: #4a3a16; }
+.edge-chip.cookie, .edge-chip.cookie-name { color: var(--kind-cookie); border-color: #1d4026; }
+.edge-chip.form-post, .edge-chip.initiator { color: var(--kind-form); border-color: #3a2a52; }
+.edge-chip.referer, .edge-chip.body-link { color: var(--kind-weak); }
+
+.tree-minimap {
+  background: var(--bg-sunken) !important;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+/* --------------------------------------------------------------- controls */
+
+button.danger { background: #5c2328; border-color: #7d3038; color: #ffd9d4; }
+button.danger:hover:not(:disabled) { background: #7d3038; border-color: #a03a44; }
+button.active { background: var(--bg-hover); border-color: var(--border-strong); }
+
+.confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #ffb4ab;
+  background: #2d1518;
+  border: 1px solid #5c2328;
+  border-radius: 6px;
+  padding: 3px 4px 3px 9px;
+  white-space: nowrap;
+}
+
+.tab-action {
+  padding: 4px 9px;
+  font-size: 12px;
+  align-self: center;
+  margin-bottom: 5px;
+}
+.tabs a { text-decoration: none; }
+.chain-actions a { text-decoration: none; }
+
+input.invalid { border-color: #7d3038; }
+.banner.compact { padding: 5px 12px; font-size: 11.5px; }
+
+/* ------------------------------------------------------------ search help */
+
+.search-help {
+  flex: none;
+  max-height: 290px;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.search-help p { margin: 0 0 8px; color: var(--text-dim); }
+.search-help code {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 3px;
+}
+.search-help .examples { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+.search-help .examples .chip { font-size: 11px; }
+.search-help .kv td { padding: 1px 10px 1px 0; }
+.search-help .kv td.k { color: var(--kind-token); }

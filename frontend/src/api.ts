@@ -1,4 +1,11 @@
-import type { EntryDetail, GraphView, SessionDetail, SessionMeta } from "./types";
+import type {
+  EntryDetail,
+  GraphView,
+  SearchField,
+  SearchResult,
+  SessionDetail,
+  SessionMeta,
+} from "./types";
 
 async function json<T>(response: Response): Promise<T> {
   if (!response.ok) {
@@ -67,5 +74,27 @@ export const api = {
     return fetch(`/api/sessions/${id}/graph?${params}`).then(json<GraphView>);
   },
 
+  /** Field-aware filtering. Runs server-side because it reaches into headers,
+   *  cookies and bodies, none of which the timeline payload carries. */
+  search: (id: string, q: string) =>
+    fetch(`/api/sessions/${id}/search?q=${encodeURIComponent(q)}`).then(json<SearchResult>),
+
+  searchFields: () =>
+    fetch("/api/search/fields")
+      .then(json<{ fields: SearchField[] }>)
+      .then((body) => body.fields),
+
   scriptUrl: (id: string, target: number) => `/api/sessions/${id}/path.sh?target=${target}`,
+
+  harUrl: (
+    id: string,
+    target: number,
+    scope: "tree" | "chain" | "required",
+    options: { mandatoryOnly?: boolean; includeStatic?: boolean } = {},
+  ) => {
+    const params = new URLSearchParams({ target: String(target), scope });
+    if (options.mandatoryOnly) params.set("mandatoryOnly", "true");
+    if (options.includeStatic === false) params.set("includeStatic", "false");
+    return `/api/sessions/${id}/subtree.har?${params}`;
+  },
 };

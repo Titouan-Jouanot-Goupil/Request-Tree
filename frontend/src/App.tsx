@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { GraphView, SessionDetail, SessionMeta } from "./types";
+import type { GraphView, SearchField, SessionDetail, SessionMeta } from "./types";
 import CriticalPath from "./components/CriticalPath";
 import Inspector from "./components/Inspector";
 import RequestTree from "./components/RequestTree";
@@ -16,6 +16,9 @@ export default function App() {
   const [target, setTarget] = useState<number | null>(null);
   const [view, setView] = useState<GraphView | null>(null);
   const [tab, setTab] = useState<Tab>("chain");
+  // Selections you have visited, so exploring the tree is reversible.
+  const [history, setHistory] = useState<number[]>([]);
+  const [fields, setFields] = useState<SearchField[]>([]);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
   const [includeStatic, setIncludeStatic] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -26,11 +29,17 @@ export default function App() {
     setError(null);
     setTarget(null);
     setView(null);
+    setHistory([]);
     try {
       setSession(await api.session(id));
     } catch (cause) {
       setError(`Could not load that capture: ${(cause as Error).message}`);
     }
+  }, []);
+
+  // The searchable fields are served by the API so the help stays truthful.
+  useEffect(() => {
+    api.searchFields().then(setFields).catch(() => setFields([]));
   }, []);
 
   // On first paint, offer whatever is already on the volume.
@@ -86,10 +95,39 @@ export default function App() {
     }
   }
 
+  // A ref rather than a dependency: select() is handed to the timeline, the tree
+  // and the chain, and must not be rebuilt every time the selection changes.
+  // Queueing one state update from inside another's updater is not safe.
+  const targetRef = useRef<number | null>(null);
+  useEffect(() => {
+    targetRef.current = target;
+  }, [target]);
+
   const select = useCallback((id: number) => {
+    const previous = targetRef.current;
+    if (previous !== null && previous !== id) setHistory((past) => [...past, previous]);
     setTarget(id);
-    setTab((current) => (current === "tree" ? "tree" : current === "inspector" ? "inspector" : "chain"));
   }, []);
+
+  const goBack = useCallback(() => {
+    if (history.length === 0) return;
+    setTarget(history[history.length - 1]);
+    setHistory(history.slice(0, -1));
+  }, [history]);
+
+  // Alt+Left mirrors the browser's own back gesture without touching history.
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const typing = (event.target as HTMLElement | null)?.closest("input, select, textarea");
+      if (typing) return;
+      if ((event.altKey && event.key === "ArrowLeft") || event.key === "Backspace") {
+        event.preventDefault();
+        goBack();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [goBack]);
 
   const signalWarning = useMemo(() => {
     const signals = session?.meta.signals;
@@ -150,11 +188,13 @@ export default function App() {
       <div className="panes">
         <div className="pane-left">
           <Timeline
+            sessionId={meta.id}
             entries={session.entries}
             view={view}
             selected={target}
             onSelect={select}
             durationMs={meta.durationMs}
+            fields={fields}
           />
         </div>
 
@@ -181,6 +221,19 @@ export default function App() {
             >
               Request
             </button>
+            <button
+              className="tab-action"
+              onClick={goBack}
+              disabled={history.length === 0}
+              title={
+                history.length
+                  ? `Back to #${history[history.length - 1]} (Alt+Left)`
+                  : "No earlier selection"
+              }
+            >
+              ← Back
+              {history.length > 0 && <span className="count">{history.length}</span>}
+            </button>
             <div className="spacer" style={{ flex: 1 }} />
             {tab === "tree" && (
               <>
@@ -200,6 +253,18 @@ export default function App() {
                   />
                   include assets
                 </label>
+                {view && (
+                  <a
+                    href={api.harUrl(meta.id, view.target, "tree", {
+                      mandatoryOnly,
+                      includeStatic,
+                    })}
+                  >
+                    <button className="tab-action" title="Export this tree as a .har file">
+                      Export .har
+                    </button>
+                  </a>
+                )}
               </>
             )}
           </div>
@@ -219,6 +284,8 @@ export default function App() {
                 entries={session.entries}
                 sessionId={meta.id}
                 scriptUrl={api.scriptUrl(meta.id, view.target)}
+                chainHarUrl={api.harUrl(meta.id, view.target, "chain")}
+                treeHarUrl={api.harUrl(meta.id, view.target, "required")}
                 onSelect={select}
               />
             ) : (

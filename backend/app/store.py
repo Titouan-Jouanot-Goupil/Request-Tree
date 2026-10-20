@@ -190,6 +190,20 @@ def load_graph(session_id: str) -> DependencyGraph:
     return graph
 
 
+def raw_log(session_id: str) -> dict:
+    """The original ``log`` object as uploaded.
+
+    Read on demand rather than cached: exporting is rare, and keeping a 14 MB
+    capture's parsed JSON resident per session would dwarf everything else.
+    """
+    path = _dir(session_id) / "raw.har.gz"
+    if not path.exists():
+        raise SessionNotFound(session_id)
+    with gzip.open(path, "rb") as fh:
+        raw = fh.read()
+    return json.loads(raw.decode("utf-8-sig", "replace"))["log"]
+
+
 def delete(session_id: str) -> None:
     directory = _dir(session_id)
     if not directory.exists():
