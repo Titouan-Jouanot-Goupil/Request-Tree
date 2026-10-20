@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { GraphView, SearchField, SlimEntry } from "../types";
+import type { GraphView, SearchField, SearchMatch, SlimEntry } from "../types";
 import { formatBytes, statusClass } from "../format";
+import Highlight from "./Highlight";
 
 const ROW_HEIGHT = 26;
 const OVERSCAN = 12;
@@ -15,6 +16,7 @@ interface Props {
   onSelect: (id: number) => void;
   durationMs: number;
   fields: SearchField[];
+  onNeedles: (needles: string[]) => void;
 }
 
 const TYPE_GROUPS: Record<string, string[]> = {
@@ -47,6 +49,7 @@ export default function Timeline({
   onSelect,
   durationMs,
   fields,
+  onNeedles,
 }: Props) {
   const [query, setQuery] = useState("");
   const [host, setHost] = useState("");
@@ -57,6 +60,8 @@ export default function Timeline({
   const [viewportHeight, setViewportHeight] = useState(600);
 
   const [matchedIds, setMatchedIds] = useState<Set<number> | null>(null);
+  const [matchInfo, setMatchInfo] = useState<Record<string, SearchMatch[]>>({});
+  const [needles, setNeedles] = useState<string[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -68,8 +73,11 @@ export default function Timeline({
   useEffect(() => {
     if (!serverSide) {
       setMatchedIds(null);
+      setMatchInfo({});
       setSearchError(null);
       setSearching(false);
+      // A plain query is a URL substring, and that is what gets highlighted.
+      setNeedles(query.trim() ? [query.trim()] : []);
       return;
     }
     let active = true;
@@ -80,11 +88,18 @@ export default function Timeline({
         .then((result) => {
           if (!active) return;
           setMatchedIds(new Set(result.ids));
+          setMatchInfo(result.matches ?? {});
+          // Highlight what was actually searched for, wherever it turns up.
+          setNeedles(
+            result.terms.filter((term) => !term.negated).map((term) => term.value),
+          );
           setSearchError(null);
         })
         .catch((cause: Error) => {
           if (!active) return;
           setMatchedIds(new Set());
+          setMatchInfo({});
+          setNeedles([]);
           setSearchError(cause.message);
         })
         .finally(() => active && setSearching(false));
@@ -98,8 +113,15 @@ export default function Timeline({
   // A new capture must not inherit the previous one's matches.
   useEffect(() => {
     setMatchedIds(null);
+    setMatchInfo({});
+    setNeedles([]);
     setSearchError(null);
   }, [sessionId]);
+
+  // The inspector highlights the same text, so it needs the same needles.
+  useEffect(() => {
+    onNeedles(needles);
+  }, [needles, onNeedles]);
 
   const hosts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -279,8 +301,10 @@ export default function Timeline({
                     {entry.aborted ? "—" : entry.status}
                   </span>
                   <span className="url">
-                    <span className="host">{entry.host}</span>
-                    {entry.path}
+                    <span className="host">
+                      <Highlight text={entry.host} needles={needles} />
+                    </span>
+                    <Highlight text={entry.path} needles={needles} />
                   </span>
                   <span className="bar-track">
                     <span
@@ -288,6 +312,22 @@ export default function Timeline({
                       style={{ left: `${Math.min(left, 99)}%`, width: `${width}%` }}
                     />
                   </span>
+                  {(() => {
+                    const hits = matchInfo[String(entry.id)];
+                    const elsewhere = hits?.filter(
+                      (hit) => !["url", "host", "path"].includes(hit.field),
+                    );
+                    if (!elsewhere?.length) return null;
+                    const unique = [...new Set(elsewhere.map((hit) => hit.field))];
+                    return (
+                      <span
+                        className="match-badge"
+                        title={elsewhere.map((hit) => `${hit.field}: ${hit.snippet}`).join("\n\n")}
+                      >
+                        {unique.join(" ")}
+                      </span>
+                    );
+                  })()}
                   <span className="size">{formatBytes(entry.responseSize)}</span>
                 </div>
               );

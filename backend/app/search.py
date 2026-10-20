@@ -96,9 +96,13 @@ def _pairs(items: list[dict], key: str = "name", value: str = "value") -> list[s
 
 
 class EntryIndex:
-    """Lower-cased haystacks for one entry, built once per search."""
+    """Haystacks for one entry, built once per search.
 
-    __slots__ = ("fields", "everything")
+    Keeps both the original text (for snippets the user can read) and a
+    lower-cased copy (for matching).
+    """
+
+    __slots__ = ("fields", "original", "everything")
 
     def __init__(self, entry: har.Entry, response_body: str):
         set_cookie = har.headers_all(entry.respHeaders, "set-cookie")
@@ -135,6 +139,7 @@ class EntryIndex:
         self.fields["body"] = "\n".join(
             [self.fields["body-field"], self.fields["body-value"], entry.postTextPreview or ""]
         )
+        self.original = dict(self.fields)
         for key, value in self.fields.items():
             self.fields[key] = value.lower()
         self.everything = "\n".join(self.fields.values())
@@ -148,6 +153,40 @@ class EntryIndex:
             hit = term.value in self.fields.get(term.field, "")
         return not hit if term.negated else hit
 
+    def locate(self, term: Term, limit: int = 3) -> list[dict]:
+        """Where this term matched, with a readable snippet around each hit.
+
+        A row can match on something the timeline never shows -- a cookie value,
+        a field buried in a response body -- so the UI has to be able to say why
+        a request is in the list.
+        """
+        if term.negated or term.field == "status":
+            return []
+        fields = (
+            [f for f in self.original if f not in ("cookie", "header", "query", "body", "text")]
+            if term.field == "text"
+            else [term.field]
+        )
+        found: list[dict] = []
+        for field in fields:
+            haystack = self.fields.get(field, "")
+            at = haystack.find(term.value)
+            if at == -1:
+                continue
+            text = self.original.get(field, "")
+            start = max(0, at - 36)
+            end = min(len(text), at + len(term.value) + 36)
+            found.append(
+                {
+                    "field": field,
+                    "snippet": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else ""),
+                    "match": text[at : at + len(term.value)],
+                }
+            )
+            if len(found) >= limit:
+                break
+        return found
+
 
 def _status_matches(status: str, wanted: str) -> bool:
     klass = _STATUS_CLASS.match(wanted)
@@ -158,20 +197,27 @@ def _status_matches(status: str, wanted: str) -> bool:
 
 def search(
     entries: list[har.Entry], bodies: list[str], query: str
-) -> tuple[list[int], list[Term]]:
-    """Entry ids matching every term, plus the parsed terms for the UI to echo."""
+) -> tuple[list[int], list[Term], dict[int, list[dict]]]:
+    """Entry ids matching every term, the parsed terms, and where each matched."""
     terms = parse(query)
     if not terms:
-        return [entry.id for entry in entries], terms
+        return [entry.id for entry in entries], terms, {}
 
     # Only build the haystacks a query actually needs; response bodies are the
     # expensive one and most queries never touch them.
     wants_body = any(t.field in ("response-body", "text") for t in terms)
 
     matched: list[int] = []
+    where: dict[int, list[dict]] = {}
     for entry in entries:
         body = bodies[entry.id] if wants_body else ""
         index = EntryIndex(entry, body)
-        if all(index.matches(term) for term in terms):
-            matched.append(entry.id)
-    return matched, terms
+        if not all(index.matches(term) for term in terms):
+            continue
+        matched.append(entry.id)
+        hits: list[dict] = []
+        for term in terms:
+            hits.extend(index.locate(term))
+        if hits:
+            where[entry.id] = hits[:4]
+    return matched, terms, where

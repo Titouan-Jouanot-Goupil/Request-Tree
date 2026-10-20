@@ -81,6 +81,18 @@ Fields: `url`, `host`, `path`, `method`, `status` (`404` or `3xx`), `type`,
 `resp-header`, `query[-name|-value]`, `body`, `body-field`, `body-value`,
 `response-body`, and `text` for all of them at once.
 
+`response-body:` searches what the server sent back and `body:` what the request
+posted, both on any run of characters — paste a token or a fragment of HTML in
+and find which response first mentioned it. `text:` searches everything at once
+when you don't yet know where the value lives.
+
+**Matches are highlighted wherever they are.** In the request list the matching
+text is highlighted in place; when the hit is somewhere the list can't show — a
+cookie value, a form field, a response body — the row gets a badge naming that
+field, with the surrounding text on hover. In the Request tab every hit is
+highlighted across the URL, query string, headers, cookies, body fields and the
+response body, and the body is scrolled to the first hit.
+
 URL-only filtering happens in the browser and stays instant as you type; field
 queries reach into headers, cookies and bodies, so they are resolved by the API.
 
@@ -95,14 +107,37 @@ Entries are copied verbatim and kept in capture order, so an export reopens in
 this tool, in the browser's network panel, or in any other HAR viewer. Re-importing
 an export reproduces the same chain — there is a test for exactly that.
 
-There is also **Copy as curl script** / **Download .sh**, which emits the chain as
-ordered curl calls sharing a cookie jar.
+### Replaying the chain
+
+**Copy as curl script** / **Download .sh** emits the chain as ordered `curl`
+calls sharing a cookie jar. Values that an earlier step produces are
+**re-extracted from the live response** and passed on in shell variables, so a
+ticket or a CSRF token is whatever the server just issued rather than the stale
+one from the capture:
+
+```bash
+TICKET="$(grab "$WORK/step01" ticket ST-414-…)"
+curl … "https://idp.example/Authn/External?ticket=${TICKET}"
+```
+
+Each step saves its response under `$WORK` for inspection. If a value can't be
+re-extracted the script falls back to the captured one and warns, naming the
+step. Values minted by a request outside the chain are left as captured, with a
+comment saying which request produced them.
+
+If *Copy* is refused, the browser is blocking clipboard access because the page
+isn't on `https` or `localhost`; the button falls back to a legacy copy, and
+*Download .sh* always works.
 
 ## Getting around
 
 Clicking a node in the tree selects it, which re-roots the whole view on that
 request. **← Back** (or `Alt+Left`) returns to the previous selection, so you can
 follow a dependency, look around, and come back.
+
+A **Guide** button in the header explains, in the app itself: how to take a
+capture that isn't missing half the flow, how to read the tree (including what
+`cookie +1` means), what each export contains, and the search syntax.
 
 ## How it decides what is mandatory
 
@@ -196,4 +231,6 @@ frontend/src/
   components/ProvenanceEdge.tsx one edge and its label chip
   components/CriticalPath.tsx   the numbered chain with reasons — the main readout
   components/Inspector.tsx      headers, cookies, params, body
+  components/Highlight.tsx      marks search hits in any text
+  components/Guide.tsx          the in-app explanations
 ```

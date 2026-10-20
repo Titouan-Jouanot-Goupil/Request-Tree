@@ -591,3 +591,38 @@ pre.snippet {
 .tree-wrap { position: relative; }
 .chain-head .link { margin-left: auto; font-size: 12px; }
 .script-note { max-width: 78ch; margin: -6px 0 16px; }
+
+/* ------------------------------------------------------------ search hits */
+
+mark.hit {
+  background: #4a3a16;
+  color: #ffd98a;
+  border-radius: 2px;
+  padding: 0 1px;
+  box-shadow: 0 0 0 1px #6b541f;
+}
+.row mark.hit { background: #5a4518; color: #ffe3a3; box-shadow: none; }
+pre.body mark.hit { scroll-margin: 60px; }
+
+.match-badge {
+  flex: none;
+  font: 600 9.5px/1 var(--mono);
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: #2a2112;
+  border: 1px solid #4a3a16;
+  color: #f0c674;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.body-hit {
+  margin-left: 8px;
+  font: 400 10px/1 system-ui, sans-serif;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #f0c674;
+}
+.body-hit.none { color: var(--text-faint); }

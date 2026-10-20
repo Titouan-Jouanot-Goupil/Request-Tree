@@ -1,23 +1,35 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { EntryDetail } from "../types";
 import { formatBytes, formatMs, statusClass } from "../format";
+import Highlight from "./Highlight";
 
 interface Props {
   sessionId: string;
   entryId: number;
   onSelect: (id: number) => void;
+  needles: string[];
 }
 
-function Table({ rows }: { rows: { name: string; value: string }[] }) {
+function Table({
+  rows,
+  needles,
+}: {
+  rows: { name: string; value: string }[];
+  needles: string[];
+}) {
   if (rows.length === 0) return <p className="muted">none</p>;
   return (
     <table className="kv">
       <tbody>
         {rows.map((row, index) => (
           <tr key={`${row.name}-${index}`}>
-            <td className="k">{row.name}</td>
-            <td className="v">{row.value}</td>
+            <td className="k">
+              <Highlight text={row.name} needles={needles} />
+            </td>
+            <td className="v">
+              <Highlight text={row.value} needles={needles} />
+            </td>
           </tr>
         ))}
       </tbody>
@@ -25,9 +37,10 @@ function Table({ rows }: { rows: { name: string; value: string }[] }) {
   );
 }
 
-export default function Inspector({ sessionId, entryId, onSelect }: Props) {
+export default function Inspector({ sessionId, entryId, onSelect, needles }: Props) {
   const [detail, setDetail] = useState<EntryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const body = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -42,6 +55,19 @@ export default function Inspector({ sessionId, entryId, onSelect }: Props) {
     };
   }, [sessionId, entryId]);
 
+  // Scroll the body to the first hit rather than making the reader hunt for it.
+  useEffect(() => {
+    if (!detail || needles.length === 0) return;
+    const mark = body.current?.querySelector("mark");
+    mark?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [detail, needles]);
+
+  const bodyHasHit = useMemo(() => {
+    if (!detail?.bodyPreview || needles.length === 0) return false;
+    const haystack = detail.bodyPreview.toLowerCase();
+    return needles.some((needle) => haystack.includes(needle.toLowerCase()));
+  }, [detail, needles]);
+
   if (error) return <div className="inspector muted">Could not load entry: {error}</div>;
   if (!detail) return <div className="inspector muted">Loading…</div>;
 
@@ -54,7 +80,7 @@ export default function Inspector({ sessionId, entryId, onSelect }: Props) {
         <span className={statusClass(detail.status)}>
           {detail.aborted ? "no response recorded" : `${detail.status} ${detail.statusText}`}
         </span>{" "}
-        {detail.url}
+        <Highlight text={detail.url} needles={needles} />
       </div>
       <p className="muted">
         #{detail.id} · {detail.resourceType} · {detail.mimeType || "no mime type"} ·{" "}
@@ -102,7 +128,7 @@ export default function Inspector({ sessionId, entryId, onSelect }: Props) {
       {detail.query.length > 0 && (
         <>
           <h3>Query string</h3>
-          <Table rows={detail.query} />
+          <Table rows={detail.query} needles={needles} />
         </>
       )}
 
@@ -110,6 +136,7 @@ export default function Inspector({ sessionId, entryId, onSelect }: Props) {
         <>
           <h3>Request body ({detail.postMime ?? "unknown type"})</h3>
           <Table
+            needles={needles}
             rows={detail.postParams.map((param) => ({
               name: param.name,
               value: param.fileName ? `<file ${param.fileName}>` : param.value,
@@ -121,35 +148,51 @@ export default function Inspector({ sessionId, entryId, onSelect }: Props) {
       {detail.postParams.length === 0 && detail.postTextPreview && (
         <>
           <h3>Request body ({detail.postMime ?? "unknown type"})</h3>
-          <pre className="body">{detail.postTextPreview}</pre>
+          <pre className="body">
+            <Highlight text={detail.postTextPreview} needles={needles} />
+          </pre>
         </>
       )}
 
       <h3>Request headers</h3>
-      <Table rows={detail.reqHeaders} />
+      <Table rows={detail.reqHeaders} needles={needles} />
 
       {detail.reqCookies.length > 0 && (
         <>
           <h3>Cookies sent</h3>
-          <Table rows={detail.reqCookies} />
+          <Table rows={detail.reqCookies} needles={needles} />
         </>
       )}
 
       <h3>Response headers</h3>
-      <Table rows={detail.respHeaders} />
+      <Table rows={detail.respHeaders} needles={needles} />
 
       {timings.length > 0 && (
         <>
           <h3>Timings</h3>
           <Table
+            needles={needles}
             rows={timings.map(([name, value]) => ({ name, value: formatMs(value) }))}
           />
         </>
       )}
 
-      <h3>Response body{detail.bodyTruncated ? " (truncated)" : ""}</h3>
+      <h3>
+        Response body{detail.bodyTruncated ? " (truncated)" : ""}
+        {needles.length > 0 && (
+          <span className={`body-hit${bodyHasHit ? "" : " none"}`}>
+            {bodyHasHit
+              ? "match highlighted below"
+              : detail.bodyTruncated
+                ? "no match in the part kept — the full body may still contain it"
+                : "no match here"}
+          </span>
+        )}
+      </h3>
       {detail.bodyPreview ? (
-        <pre className="body">{detail.bodyPreview}</pre>
+        <pre className="body" ref={body}>
+          <Highlight text={detail.bodyPreview} needles={needles} />
+        </pre>
       ) : (
         <p className="muted">
           not captured — binary payload, or the export was made without response content

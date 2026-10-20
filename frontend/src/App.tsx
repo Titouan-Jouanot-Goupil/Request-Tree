@@ -21,6 +21,8 @@ export default function App() {
   const [history, setHistory] = useState<number[]>([]);
   const [fields, setFields] = useState<SearchField[]>([]);
   const [guide, setGuide] = useState<GuideSection | null>(null);
+  // What the active search is looking for, so every pane can highlight it.
+  const [needles, setNeedles] = useState<string[]>([]);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
   const [includeStatic, setIncludeStatic] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -209,6 +211,7 @@ export default function App() {
             onSelect={select}
             durationMs={meta.durationMs}
             fields={fields}
+            onNeedles={setNeedles}
           />
         </div>
 
@@ -308,7 +311,12 @@ export default function App() {
                 onExplain={(section) => setGuide(section as GuideSection)}
               />
             ) : (
-              <Inspector sessionId={meta.id} entryId={target} onSelect={select} />
+              <Inspector
+                sessionId={meta.id}
+                entryId={target}
+                onSelect={select}
+                needles={needles}
+              />
             )}
           </div>
         </div>

@@ -392,6 +392,34 @@ status:3xx method:POST       redirecting form submissions
         <code>-</code> excludes, and values containing spaces can be quoted. The{" "}
         <strong>?</strong> button next to the filter box lists every field.
       </p>
+      <h3>Searching inside bodies</h3>
+      <p>
+        <code>response-body:</code> searches what the server sent back, and <code>body:</code>{" "}
+        searches what the request posted. Both match any run of characters, so you can paste a
+        token, an id or a fragment of HTML straight in and find out which response first
+        mentioned it. <code>text:</code> searches every field at once when you do not yet know
+        where the value lives.
+      </p>
+
+      <h3>Matches are highlighted wherever they are</h3>
+      <ul>
+        <li>
+          In the request list, the matching text is highlighted in place. When the hit is
+          somewhere the list cannot show — a cookie value, a form field, a response body — the
+          row gets an amber badge naming that field instead. Hover it to read the surrounding
+          text.
+        </li>
+        <li>
+          In the <strong>Request</strong> tab every hit is highlighted: the URL, query string,
+          request and response headers, cookies, body fields and the response body. The body is
+          scrolled to the first hit automatically.
+        </li>
+        <li>
+          If the value is in a part of a large body that was not kept, the Response body heading
+          says so rather than implying there was no match.
+        </li>
+      </ul>
+
       <p className="muted">
         URL-only filtering happens in the browser and stays instant as you type. Field queries
         reach into headers, cookies and bodies, so they are answered by the server.

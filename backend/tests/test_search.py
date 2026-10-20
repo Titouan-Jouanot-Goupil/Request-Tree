@@ -6,8 +6,13 @@ from app.search import Term
 
 
 def ids(graph, entries, query):
-    matched, _ = search.search(entries, graph.index.bodies, query)
+    matched, _, _ = search.search(entries, graph.index.bodies, query)
     return matched
+
+
+def where(graph, entries, query):
+    _, _, matches = search.search(entries, graph.index.bodies, query)
+    return matches
 
 
 def test_bare_terms_filter_on_the_url(load):
@@ -113,3 +118,50 @@ def test_search_is_case_insensitive(load):
     assert ids(graph, entries, "body-field:samlresponse") == ids(
         graph, entries, "BODY-FIELD:SAMLRESPONSE"
     )
+
+
+# ------------------------------------------------- where did it actually match
+
+
+def test_match_locations_name_the_field_and_quote_the_text(load):
+    entries, graph, _ = load("form.har")
+    found = where(graph, entries, "cookie-value:ab12cd34")
+    assert found, "a match must say where it was found"
+    for hits in found.values():
+        assert all(hit["field"] == "cookie-value" for hit in hits)
+        assert all("ab12cd34" in hit["snippet"] for hit in hits)
+        assert all(hit["match"] for hit in hits)
+
+
+def test_response_body_matches_come_back_with_a_snippet(load):
+    entries, graph, _ = load("form.har")
+    found = where(graph, entries, "response-body:csrf_token")
+    assert found
+    snippet = next(iter(found.values()))[0]["snippet"]
+    assert "csrf_token" in snippet
+    # a snippet is a window, not the whole body
+    assert len(snippet) < 200
+
+
+def test_text_search_reports_which_field_it_hit(load):
+    entries, graph, _ = load("form.har")
+    found = where(graph, entries, "text:kP9x2Qm4")
+    assert found
+    fields = {hit["field"] for hits in found.values() for hit in hits}
+    # the CSRF token lives in a header, a body field and a response body
+    assert fields & {"header-value", "body-value", "response-body"}
+
+
+def test_snippets_preserve_original_case(load):
+    entries, graph, _ = load("saml.har")
+    found = where(graph, entries, "body-field:samlresponse")
+    assert found
+    assert any(
+        "SAMLResponse" in hit["snippet"] for hits in found.values() for hit in hits
+    )
+
+
+def test_negated_terms_report_no_location(load):
+    entries, graph, _ = load("form.har")
+    found = where(graph, entries, "-type:style")
+    assert found == {}

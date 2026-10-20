@@ -158,7 +158,15 @@ export interface SearchTerm {
   negated: boolean;
 }
 
+export interface SearchMatch {
+  field: string;
+  snippet: string;
+  match: string;
+}
+
 export interface SearchResult {
   ids: number[];
   terms: SearchTerm[];
+  /** entry id (as a string key) -> where the query matched */
+  matches: Record<string, SearchMatch[]>;
 }

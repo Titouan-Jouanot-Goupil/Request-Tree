@@ -189,6 +189,22 @@ def test_search_endpoint_filters_by_field(client):
     assert body["terms"] == [
         {"field": "body-field", "value": "samlresponse", "negated": False}
     ]
+    # and it says where the hit was, so the UI can show why the row matched
+    hit = body["matches"][str(body["ids"][0])][0]
+    assert hit["field"] == "body-field"
+    assert "SAMLResponse" in hit["snippet"]
+
+
+def test_search_endpoint_finds_text_inside_response_bodies(client):
+    """Searching a chain of characters in a body, and being told where it is."""
+    meta = upload(client, "saml.har")
+    body = client.get(
+        f"/api/sessions/{meta['id']}/search", params={"q": "response-body:SAMLResponse"}
+    ).json()
+    assert body["ids"], "the response carrying the assertion must be found"
+    hits = body["matches"][str(body["ids"][0])]
+    assert any(h["field"] == "response-body" for h in hits)
+    assert any("SAMLResponse" in h["snippet"] for h in hits)
 
 
 def test_search_endpoint_reports_unknown_fields(client):

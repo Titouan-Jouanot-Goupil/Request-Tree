@@ -149,10 +149,14 @@ def session_search(session_id: str, q: str = "") -> dict:
     except store.SessionNotFound:
         raise HTTPException(404, "unknown session") from None
     try:
-        ids, terms = search.search(graph.entries, graph.index.bodies, q)
+        ids, terms, where = search.search(graph.entries, graph.index.bodies, q)
     except search.SearchError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"ids": ids, "terms": [t.as_dict() for t in terms]}
+    return {
+        "ids": ids,
+        "terms": [t.as_dict() for t in terms],
+        "matches": {str(k): v for k, v in where.items()},
+    }
 
 
 @app.get("/api/search/fields")
