@@ -6,6 +6,7 @@ server sees the fresh values -- and if it replays the capture blindly, it does
 not. That is the whole feature, tested the only way that really proves it.
 """
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -30,6 +31,14 @@ FRESH_CSRF = "csrf-fresh-9f3a1b7c4d2e8f06"
 FRESH_TICKET = "ST-fresh-7c4d2e8f0611a9b3"
 STALE_CSRF = "csrf-stale-a7f3c91e4b28d650"
 STALE_TICKET = "ST-stale-6b2e8d71f0a94c35"
+
+#: What the capture recorded. A browser would have scrubbed these on export; the
+#: point is that neither reaches the server during a replay.
+CAPTURED_USER = "alice"
+CAPTURED_PASSWORD = "hunter2ZZ"
+#: What the operator supplies at run time.
+SUPPLIED_USER = "the-real-account"
+SUPPLIED_PASSWORD = "the-real-password"
 
 
 class Recorder(BaseHTTPRequestHandler):
@@ -77,6 +86,8 @@ class Recorder(BaseHTTPRequestHandler):
             self.end_headers()
             return
         Recorder.received["csrf"] = form.get("csrf", [""])[0]
+        Recorder.received["username"] = form.get("username", [""])[0]
+        Recorder.received["password"] = form.get("password", [""])[0]
         Recorder.received["session_cookie"] = self.headers.get("Cookie", "")
         self.send_response(302)
         self.send_header("Location", f"/app?ticket={FRESH_TICKET}")
@@ -140,11 +151,11 @@ def capture_of(base: str) -> bytes:
               req=[{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}],
               post={
                   "mimeType": "application/x-www-form-urlencoded",
-                  "text": f"csrf={STALE_CSRF}&username=alice&password=hunter2ZZ",
+                  "text": f"csrf={STALE_CSRF}&username={CAPTURED_USER}&password={CAPTURED_PASSWORD}",
                   "params": [
                       {"name": "csrf", "value": STALE_CSRF},
-                      {"name": "username", "value": "alice"},
-                      {"name": "password", "value": "hunter2ZZ"},
+                      {"name": "username", "value": CAPTURED_USER},
+                      {"name": "password", "value": CAPTURED_PASSWORD},
                   ],
               },
               resp=[{"name": "Location", "value": f"{base}/app?ticket={STALE_TICKET}"}]),
@@ -166,8 +177,14 @@ def run_chain(server, tmp_path):
     script = replay.as_curl_script(graph, steps, len(entries) - 1, chain=spine)
     path = tmp_path / "chain.sh"
     path.write_text(script)
+    # The script refuses to bake credentials in, so the caller supplies them.
+    environment = {
+        **os.environ,
+        "RT_USERNAME": SUPPLIED_USER,
+        "RT_PASSWORD": SUPPLIED_PASSWORD,
+    }
     result = subprocess.run(
-        [BASH, str(path)], capture_output=True, text=True, timeout=60
+        [BASH, str(path)], capture_output=True, text=True, timeout=60, env=environment
     )
     return script, result, steps
 
@@ -258,3 +275,19 @@ def test_a_chain_without_a_login_warns_loudly(load):
     assert "WARNING: this chain contains no login" in script
     assert "clear cookies" in script
     assert "contains no login; see the note" in script
+
+
+def test_the_supplied_credentials_reach_the_server_not_the_captured_ones(server, tmp_path):
+    """The whole point of keeping them out of the file: the replay signs in as
+    whoever runs it, using a password that was never written to disk."""
+    script, result, _ = run_chain(server, tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    assert Recorder.received["username"] == SUPPLIED_USER
+    assert Recorder.received["password"] == SUPPLIED_PASSWORD
+    assert Recorder.received["username"] != CAPTURED_USER
+    assert Recorder.received["password"] != CAPTURED_PASSWORD
+
+    # and neither the captured nor the supplied secret is in the file itself
+    assert CAPTURED_PASSWORD not in script
+    assert SUPPLIED_PASSWORD not in script
