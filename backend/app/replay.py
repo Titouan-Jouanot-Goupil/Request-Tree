@@ -226,33 +226,53 @@ fi
 _GRAB = r'''
 # Pull a value out of a saved response. Tries the shapes these values actually
 # take: a query parameter on a redirect, an HTML form field either way round,
-# and a JSON property.
+# and an object property with the name quoted or bare.
 #
 # Two quite different things can go wrong, and they need different answers, so
-# they are reported differently: the field may be missing from the response
-# altogether -- meaning the live flow genuinely differs from the captured one --
-# or it may be there in a shape none of the patterns match.
+# they are reported differently: the name may not appear anywhere a value could
+# follow it -- meaning the live flow differs from the captured one, or the page
+# assembles the value in script -- or it may be there in a shape none of the
+# patterns match, which is a gap worth fixing.
+#
+# Telling those apart needs exactly the question the patterns ask -- is the name
+# here *with a value after it* -- and nothing looser. Two weaker tests both get
+# this wrong on real pages. A substring search for the name answers yes far too
+# readily: "auth" occurs inside "Authentication". And looking for the name in
+# key position is still not enough, because a page may write the key without a
+# value: this capture contains
+#
+#     self.location.href = self.location.href.split('?')[0] + '?auth=' + providerName;
+#
+# where `?auth=` is followed by a quote and a variable. No pattern can read that
+# -- the value only exists once the browser runs the script -- so it has to be
+# reported as "not available here", not as a pattern that needs fixing.
 grab() {
-  local prefix="$1" name="$2" fallback="$3" value="" present=0
+  local prefix="$1" name="$2" fallback="$3" value="" named=0
   for file in "${prefix}.headers" "${prefix}.body"; do
     [ -s "$file" ] || continue
-    grep -qF -- "$name" "$file" 2>/dev/null && present=1
+    grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]" \
+      "$file" 2>/dev/null && named=1
     value=$(sed -n "s/.*[?&]${name}=\([^&\"'[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*value=[\"']\([^\"']*\)[\"'][^>]*name=[\"']${name}[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    # An unquoted key: every JavaScript object literal, and JSON written by hand.
+    [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     if [ -n "$value" ]; then break; fi
   done
   if [ -z "$value" ]; then
-    if [ "$present" = 0 ]; then
-      printf 'note: %s is absent from the response at %s. The capture had it, so the\n' \
+    if [ "$named" = 0 ]; then
+      printf 'note: %s is not in the response at %s anywhere a value could be read\n' \
         "$name" "$prefix" >&2
-      printf '      live flow differs here -- often server-side state built up by pages\n' >&2
-      printf '      this chain does not visit. Sending the captured value instead.\n' >&2
+      printf '      from. Either the live flow differs from the captured one -- often\n' >&2
+      printf '      server-side state built up by pages this chain does not visit -- or\n' >&2
+      printf '      the page builds the value in script, where no pattern reaches it.\n' >&2
+      printf '      Sending the captured value instead.\n' >&2
     else
-      printf 'warning: %s appears in %s but none of the patterns could parse it out;\n' \
+      printf 'warning: %s is named in %s but none of the patterns could read its value;\n' \
         "$name" "$prefix" >&2
-      printf '         sending the captured value. Worth looking at that file.\n' >&2
+      printf '         sending the captured one instead. This is a gap in the extractor\n' >&2
+      printf '         rather than a change upstream -- that file is worth a look.\n' >&2
     fi
     value="$fallback"
   fi

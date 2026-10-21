@@ -118,7 +118,91 @@ def test_grab_extracts_from_the_three_response_shapes(load, tmp_path):
         "jwt-FRESH",
         "STALE-FALLBACK",
     ]
-    assert "nope is absent from the response" in result.stderr
+    assert "nope is not in the response" in result.stderr
+
+
+def grab_helper(load):
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    helper = re.search(r"^grab\(\) \{.*?^\}", script, re.M | re.S)
+    assert helper, "the script must define the grab helper"
+    return helper.group(0)
+
+
+def grab(load, tmp_path, name, fallback, *, body="", headers=""):
+    """Run the real `grab` against one saved response. Returns (value, stderr)."""
+    (tmp_path / "r.headers").write_text(headers)
+    (tmp_path / "r.body").write_text(body)
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        f"set -uo pipefail\n{grab_helper(load)}\n"
+        f'grab "{tmp_path}/r" {name} {fallback}\n'
+    )
+    done = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout, done.stderr
+
+
+@needs_bash
+def test_grab_reads_an_unquoted_object_key(load, tmp_path):
+    """Every JavaScript object literal writes its keys bare."""
+    value, _ = grab(
+        load, tmp_path, "token", "STALE",
+        body='<script>var cfg = {token: "live-7f3a91e4b2", mode: 1};</script>',
+    )
+    assert value == "live-7f3a91e4b2"
+
+
+@needs_bash
+def test_a_name_with_no_value_after_it_is_reported_as_unavailable(load, tmp_path):
+    """The shape this capture actually contains.
+
+    A page that builds its own next URL writes the parameter name followed by a
+    quote and a variable:
+
+        self.location.href = ... + '?auth=' + providerName;
+
+    The value does not exist until the browser runs that line, so there is
+    nothing for any pattern to read. Saying "none of the patterns could parse
+    it" would send the reader to a file to look for something that is not there,
+    so this has to read as the live response simply not carrying the value.
+    """
+    value, errors = grab(
+        load, tmp_path, "auth", "SAMLv2ProviderConfiguration",
+        body="<script>self.location.href = self.location.href.split('?')[0] "
+             "+ '?auth=' + providerName;</script>",
+    )
+    assert value == "SAMLv2ProviderConfiguration", "it must fall back, not fail"
+    assert "is not in the response" in errors
+    assert "none of the patterns" not in errors
+    assert "gap in the extractor" not in errors
+
+
+@needs_bash
+def test_a_name_that_merely_occurs_inside_a_word_is_not_a_hit(load, tmp_path):
+    """`auth` is a substring of `Authentication`, and of much else besides."""
+    value, errors = grab(
+        load, tmp_path, "auth", "STALE",
+        body="<p>Authentication failed</p><!-- authority, authorise, unauthorised -->",
+    )
+    assert value == "STALE"
+    assert "is not in the response" in errors
+
+
+@needs_bash
+def test_the_extractor_gap_warning_is_kept_for_real_gaps(load, tmp_path):
+    """A value that is there, named, and still unreadable -- worth a look.
+
+    The quotes do not close, so no pattern can bound the value, but the name is
+    plainly sitting in front of one. That is this project's problem to fix, and
+    the message says so.
+    """
+    value, errors = grab(
+        load, tmp_path, "csrf_token", "STALE",
+        body='{"csrf_token": "' + "x" * 40,
+    )
+    assert value == "STALE"
+    assert "none of the patterns could read its value" in errors
+    assert "gap in the extractor" in errors
 
 
 def test_substituted_strings_are_shell_safe(load):
@@ -278,9 +362,9 @@ def test_grab_distinguishes_absent_from_unparseable(load, tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["CAPTURED", "CAPTURED"]
 
-    assert "is absent from the response" in result.stderr
-    assert "live flow differs here" in result.stderr
-    assert "none of the patterns could parse it out" in result.stderr
+    assert "is not in the response" in result.stderr
+    assert "live flow differs from the captured one" in result.stderr
+    assert "none of the patterns could read its value" in result.stderr
 
 
 def test_the_epilogue_explains_a_truncated_transfer(load):

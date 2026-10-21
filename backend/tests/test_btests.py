@@ -185,6 +185,48 @@ def test_only_selects_one_case():
     assert titles and all("agenda" in title for title in titles)
 
 
+# ------------------------------------- the replay log, as the harness reads it
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_stage_recognises_both_of_grabs_verdicts(tmp_path):
+    """The harness parses `grab`'s own words, so the two must stay in step.
+
+    `grab` reports two different things -- the value is not in the response
+    anywhere a pattern could read it, or it is there and named and still
+    unreadable -- and the harness treats them completely differently: the first
+    is the live site differing from the capture, the second is a gap in this
+    project's extractor. Getting them the wrong way round, or matching neither
+    after a reworded message, would quietly send every diagnosis to the wrong
+    place. So this runs the real helper and matches the real regexes.
+    """
+    import re as regex
+    import subprocess
+
+    from app import replay
+
+    helper = regex.search(r"^grab\(\) \{.*?^\}", replay._GRAB, regex.M | regex.S)
+    assert helper, "grab() must be findable in the generated script"
+
+    (tmp_path / "gone.headers").write_text("")
+    (tmp_path / "gone.body").write_text("<p>Authentication failed</p>")
+    (tmp_path / "named.headers").write_text("")
+    # named, with something value-shaped after it, and no way to bound it
+    (tmp_path / "named.body").write_text('{"csrf_token": "' + "x" * 40)
+
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        f"set -uo pipefail\n{helper.group(0)}\n"
+        f'grab "{tmp_path}/gone" auth CAPTURED >/dev/null\n'
+        f'grab "{tmp_path}/named" csrf_token CAPTURED >/dev/null\n'
+    )
+    done = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+    assert stages._ABSENT.findall(done.stderr) == ["auth"]
+    assert stages._UNPARSEABLE.findall(done.stderr) == ["csrf_token"]
+
+
 # -------------------------------------------------------------- the mock site
 
 

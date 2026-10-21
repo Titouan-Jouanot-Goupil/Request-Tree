@@ -35,11 +35,12 @@ from .shape import looks_like_html
 _WORKSPACE = re.compile(r"^responses: (\S+)", re.M)
 _STEP = re.compile(r"^step (\d+): HTTP (\S+)", re.M)
 _DIVERGED = re.compile(r"^step (\d+): HTTP (\S+).*<-- the capture had (\S+)", re.M)
-#: A value the capture had but the live response does not: the flows differ.
-_ABSENT = re.compile(r"^note: (\S+) is absent", re.M)
-#: A value that is there but none of `grab`'s patterns could parse -- that is a
-#: gap in this project's extractor, not a change upstream.
-_UNPARSEABLE = re.compile(r"^warning: (\S+) appears in", re.M)
+#: A value the capture had that the live response does not carry anywhere a
+#: pattern could read it: the flows differ, or the page builds it in script.
+_ABSENT = re.compile(r"^note: (\S+) is not in the response", re.M)
+#: A value that is there, named, and still unreadable -- a gap in this project's
+#: extractor rather than a change upstream, so this one is ours to fix.
+_UNPARSEABLE = re.compile(r"^warning: (\S+) is named in", re.M)
 _CURL_FAILED = re.compile(r"^step (\d+): curl exited (\d+)", re.M)
 
 
@@ -363,11 +364,21 @@ def replay(context, case: CaptureCase) -> None:
             blame="upstream",
         )
 
-        for name in _ABSENT.findall(run.stderr):
+        absent = _ABSENT.findall(run.stderr)
+        for name in absent:
             report.check(
-                WARN,
-                f"{name} is absent from the live response",
-                "normal when the capture passed through pages this chain skips",
+                WARN if case.replay.tolerate_absent_fields else FAIL,
+                f"{name} is not in the live response",
+                "normal when the capture passed through pages this chain skips, or "
+                "when the page builds the value in script",
+            )
+        if absent and not case.replay.tolerate_absent_fields:
+            context.expect(
+                False,
+                "every value the capture carried is in the live responses too",
+                f"the live flow no longer produces {', '.join(absent[:6])}",
+                blame="upstream",
+                counted=False,
             )
         unparseable = _UNPARSEABLE.findall(run.stderr)
         for name in unparseable:
