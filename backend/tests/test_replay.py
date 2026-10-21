@@ -1,4 +1,5 @@
 """The curl export has to actually run, with live values rather than stale ones."""
+import os
 import re
 import shutil
 import subprocess
@@ -133,7 +134,9 @@ def test_substituted_strings_are_shell_safe(load):
         argument = line.split(' > "$WORK')[0].rstrip(" \\")
         if "${" not in argument:
             continue
-        for match in re.finditer(r"(?<!\\)\$(?!\{[A-Z0-9_]+\})", argument):
+        # Two deliberate forms: ${VAR} for an extracted value, and
+        # ${VAR:?message} for a credential the caller must supply.
+        for match in re.finditer(r"(?<!\\)\$(?!\{[A-Z0-9_]+(:\?[^}]*)?\})", argument):
             pytest.fail(f"unescaped $ in {argument!r} at {match.start()}")
 
 
@@ -284,3 +287,71 @@ def test_the_epilogue_explains_a_truncated_transfer(load):
     script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
     assert "curl exited 56" in script
     assert "close_notify" in script
+
+
+# ------------------------------------------------ credentials stay out of the file
+
+
+def test_credential_fields_become_environment_variables(load):
+    """A browser scrubs password fields on export, so the captured value is a
+    placeholder; and where it does not, a real password must not end up in a
+    file the user might share."""
+    entries, graph, _ = load("saml.har")
+    target = next(i for i, e in enumerate(entries) if "/portal/Agenda.aspx" in e.url)
+    spine, _ = graph.spine(target)
+    steps = sorted(graph.required_set(spine))
+    script = replay.as_curl_script(graph, steps, target, chain=spine)
+
+    assert '--data-urlencode "username=${RT_USERNAME:?set RT_USERNAME}"' in script
+    assert '--data-urlencode "password=${RT_PASSWORD:?set RT_PASSWORD}"' in script
+    # the captured values must not survive anywhere in the file
+    captured = {
+        p["value"]
+        for node in steps
+        for p in graph.entries[node].postParams
+        if p["name"] in ("username", "password")
+    }
+    for value in captured:
+        assert value not in script, f"{value!r} was baked into the script"
+
+
+def test_the_script_says_which_variables_to_set(load):
+    entries, graph, _ = load("saml.har")
+    target = next(i for i, e in enumerate(entries) if "/portal/Agenda.aspx" in e.url)
+    spine, _ = graph.spine(target)
+    steps = sorted(graph.required_set(spine))
+    script = replay.as_curl_script(graph, steps, target, chain=spine)
+    assert "RT_USERNAME=... RT_PASSWORD=... ./this-script.sh" in script
+    assert replay.credential_vars(graph, steps) == ["RT_USERNAME", "RT_PASSWORD"]
+
+
+@needs_bash
+def test_it_refuses_to_run_before_making_any_request(load, tmp_path):
+    entries, graph, _ = load("saml.har")
+    target = next(i for i, e in enumerate(entries) if "/portal/Agenda.aspx" in e.url)
+    spine, _ = graph.spine(target)
+    steps = sorted(graph.required_set(spine))
+    path = tmp_path / "chain.sh"
+    path.write_text(replay.as_curl_script(graph, steps, target, chain=spine))
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RT_")}
+    env["TMPDIR"] = str(tmp_path)
+    result = subprocess.run(
+        [BASH, str(path)], capture_output=True, text=True, timeout=60, env=env
+    )
+    assert result.returncode != 0
+    assert "RT_USERNAME" in result.stderr
+    # it must bail before the first curl, not halfway through a login
+    assert "step 01: HTTP" not in result.stdout
+    # and still clean up after itself
+    assert not list(tmp_path.glob("request-tree-*"))
+
+
+def test_a_chain_without_a_login_needs_no_variables(load):
+    entries, graph, _ = load("plain.har")
+    target = len(entries) - 1
+    spine, _ = graph.spine(target)
+    steps = sorted(graph.required_set(spine))
+    assert replay.credential_vars(graph, steps) == []
+    script = replay.as_curl_script(graph, steps, target, chain=spine)
+    assert "RT_" not in script

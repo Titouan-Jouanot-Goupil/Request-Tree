@@ -336,11 +336,22 @@ class DependencyGraph:
 
 # ---------------------------------------------------------------------- seeds
 
-_CRED_PARAM = re.compile(
+#: Fields that carry a secret. Also used by the replay script, which refuses to
+#: bake these into a file you might share.
+CREDENTIAL_PARAM = re.compile(
     r"(?:^|_|\b)(pass(?:word|wd)?|pwd|passe|motdepasse|secret|otp|totp|mfa_?code|"
     r"client_secret|credential)s?(?:$|_|\b)",
     re.I,
 )
+
+#: Fields that name the account. Not secret, but browsers scrub them on export
+#: too, so the captured value is a placeholder rather than anything usable.
+IDENTITY_PARAM = re.compile(
+    r"(?:^|_|\b)(user(?:name|id)?|login|logon|uid|e?mail|account|identifiant)s?(?:$|_|\b)",
+    re.I,
+)
+
+_CRED_PARAM = CREDENTIAL_PARAM
 _SEED_KINDS = (
     (0, "credentials", "credentials submitted"),
     (1, "tokenGrant", "OAuth token exchange"),

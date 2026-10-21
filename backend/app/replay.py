@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import shlex
 
-from .graph import DependencyGraph
+from .graph import CREDENTIAL_PARAM, IDENTITY_PARAM, DependencyGraph
 
 #: Headers worth replaying. Hop-by-hop and fingerprinting headers are noise.
 _KEEP = {
@@ -33,6 +33,16 @@ _KEEP = {
 _MIN_SUBSTITUTION = 8
 
 _SHELL_UNSAFE = re.compile(r'(["\\`$])')
+
+
+def _is_credential(name: str) -> bool:
+    return bool(CREDENTIAL_PARAM.search(name or "") or IDENTITY_PARAM.search(name or ""))
+
+
+def _env_name(name: str) -> str:
+    """Environment variable a credential field is read from."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name or "").strip("_").upper() or "VALUE"
+    return f"RT_{cleaned}"
 
 
 def _var_name(name: str, taken: set[str]) -> str:
@@ -251,6 +261,18 @@ grab() {
 '''
 
 
+def credential_vars(graph: DependencyGraph, steps: list[int]) -> list[str]:
+    """Environment variables the script needs, in the order they are first used."""
+    found: list[str] = []
+    for node in steps:
+        for param in graph.entries[node].postParams:
+            if _is_credential(param["name"]):
+                variable = _env_name(param["name"])
+                if variable not in found:
+                    found.append(variable)
+    return found
+
+
 def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
     """curl flags for one request, one per list item."""
     flags = [
@@ -273,7 +295,17 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
 
     if entry.postParams and "urlencoded" in (entry.postMime or ""):
         for param in entry.postParams:
-            pair = f"{param['name']}={param['value']}"
+            name = param["name"]
+            if _is_credential(name):
+                # Never baked in. The browser scrubbed it on export anyway, so
+                # the captured value is a placeholder; and where it did not, a
+                # real password has no business sitting in a shareable file.
+                variable = _env_name(name)
+                flags.append(
+                    f'--data-urlencode "{name}=${{{variable}:?set {variable}}}"'
+                )
+                continue
+            pair = f"{name}={param['value']}"
             flags.append(f"--data-urlencode {bindings.interpolate(pair)}")
     elif entry.postTextPreview:
         flags.append(f"--data-raw {bindings.interpolate(entry.postTextPreview)}")
@@ -305,6 +337,7 @@ def as_curl_script(
 
     on_steps = set(steps)
     login = [s for s in graph.seeds if s.index in on_steps and s.is_auth]
+    credentials = credential_vars(graph, steps)
 
     lines = [
         "#!/usr/bin/env bash",
@@ -340,6 +373,17 @@ def as_curl_script(
             "# ---------------------------------------------------------------------",
         ]
 
+    if credentials:
+        lines += [
+            "#",
+            "# This chain signs in, so it needs credentials. They are deliberately not",
+            "# baked into the script: the browser scrubbed them on export, so the captured",
+            "# values are placeholders, and where it did not, a password has no business",
+            "# sitting in a file you might share. Supply them in the environment:",
+            "#",
+            f"#     {' '.join(f'{name}=...' for name in credentials)} ./this-script.sh",
+        ]
+
     if dynamic:
         lines += [
             "#",
@@ -363,6 +407,15 @@ def as_curl_script(
             'echo "WARNING: this chain contains no login; see the note at the top of this script." >&2',
             'echo >&2',
         ]
+    if credentials:
+        # Fail before the first request rather than halfway through a login flow.
+        lines.append("")
+        for variable in credentials:
+            lines.append(
+                f': "${{{variable}:?missing -- rerun as '
+                f'{" ".join(f"{name}=..." for name in credentials)} $0}}"'
+            )
+
     lines += [_GRAB]
 
     for step, node in enumerate(steps):
