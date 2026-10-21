@@ -1,0 +1,35 @@
+# One service, one image, one port. Put your own reverse proxy in front of it.
+#
+#   cp .env.example .env                 then edit it
+#   docker compose up --build            local
+#   docker compose build                 then: docker stack deploy -c docker-compose.yml request-tree
+#
+# Swarm notes: `build:` is ignored by `docker stack deploy`, which uses `image:`,
+# so build (and push to a registry for multi-node) first. There is deliberately
+# no container_name, no depends_on and no bind mount -- none of those work in
+# swarm. Swarm ignores `restart:` and uses `deploy.restart_policy`; compose
+# ignores `deploy` and uses `restart:`. Both are set so either works.
+services:
+  request-tree:
+    build: .
+    image: request-tree:latest
+    ports:
+      - "${PUBLISH_HOST:-127.0.0.1}:${PUBLISH_PORT:-8080}:8080"
+    volumes:
+      - sessions:/data
+    environment:
+      # Serve under a reverse-proxy sub-path, e.g. /reverse. Empty = root.
+      BASE_PATH: "${BASE_PATH:-}"
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-256}"
+      SESSION_RETENTION_DAYS: "${SESSION_RETENTION_DAYS:-30}"
+      BODY_PREVIEW_KB: "${BODY_PREVIEW_KB:-64}"
+      TOKEN_LOOKBACK: "${TOKEN_LOOKBACK:-500}"
+      MAX_BODY_SCAN: "${MAX_BODY_SCAN:-4000000}"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+
+volumes:
+  sessions:

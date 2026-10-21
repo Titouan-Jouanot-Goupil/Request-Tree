@@ -23,8 +23,10 @@ turns that list into a dependency graph and highlights the minimal path.
 
 ## Run it
 
+### Prod
+
 ```bash
-docker compose up --build
+docker compose up -f compose.yml -f compose.prod.yml -d --build
 ```
 
 Then open <http://localhost:8080> and drop in a `.har`.
@@ -58,6 +60,12 @@ node-local, so a second replica would not see the same captures.
 
 ### Development
 
+>Use docker compose :
+```bash
+docker compose up --build
+```
+
+>Or launch parts of the project :
 Two processes, with Vite proxying `/api` to the backend:
 
 ```bash
