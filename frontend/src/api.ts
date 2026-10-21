@@ -48,20 +48,42 @@ export const api = {
       request.upload.onprogress = (event) => {
         if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
       };
+      const megabytes = (file.size / 1048576).toFixed(1);
       request.onload = () => {
         if (request.status === 201) {
           resolve(JSON.parse(request.responseText));
-        } else {
-          let message = `${request.status} ${request.statusText}`;
-          try {
-            message = JSON.parse(request.responseText).detail ?? message;
-          } catch {
-            /* keep the status line */
-          }
-          reject(new Error(message));
+          return;
         }
+        let message = `${request.status} ${request.statusText}`;
+        let fromApp = false;
+        try {
+          const detail = JSON.parse(request.responseText).detail;
+          if (detail) {
+            message = detail;
+            fromApp = true;
+          }
+        } catch {
+          /* not a JSON body, so the response did not come from this app */
+        }
+        if (request.status === 413 && !fromApp) {
+          // The app answers 413 with JSON. An HTML one came from something in
+          // front of it, and nginx's default limit is 1 MB -- small enough that
+          // essentially every real capture hits it.
+          message =
+            `This ${megabytes} MB capture was rejected by the reverse proxy in front of ` +
+            `request-tree, not by request-tree itself. Raise the proxy's body limit: in ` +
+            `nginx add "client_max_body_size 256m;" to the location block and reload it.`;
+        }
+        reject(new Error(message));
       };
-      request.onerror = () => reject(new Error("upload failed"));
+      request.onerror = () =>
+        reject(
+          new Error(
+            `Upload of ${megabytes} MB failed before a reply came back. A proxy in front of ` +
+              `request-tree may have closed the connection — check its body size limit ` +
+              `(nginx: client_max_body_size).`,
+          ),
+        );
       request.send(body);
     });
   },

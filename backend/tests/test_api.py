@@ -373,3 +373,17 @@ def test_diagnostics_shows_a_body_scanning_regression(client, monkeypatch):
 
     assert after["bodiesScanned"] < before["bodiesScanned"]
     assert after["edgeKinds"].get("token", 0) < before["edgeKinds"]["token"]
+
+
+def test_the_apps_own_size_limit_answers_with_json(client, monkeypatch):
+    """So the UI can tell it apart from a proxy's HTML 413 and say which one
+    actually rejected the upload."""
+    from app import main
+
+    monkeypatch.setattr(main, "MAX_UPLOAD_MB", 0)
+    response = client.post(
+        "/api/sessions", files={"file": ("big.har", b"x" * 4096, "application/json")}
+    )
+    assert response.status_code == 413
+    assert response.headers["content-type"].startswith("application/json")
+    assert "MAX_UPLOAD_MB" in response.json()["detail"]

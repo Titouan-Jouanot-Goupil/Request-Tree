@@ -125,7 +125,44 @@ class _Bindings:
         return f'"{body}"'
 
 
-_PRELUDE = r'''
+_WORKSPACE = r'''
+# Everything this script writes -- the cookie jar and every saved response --
+# holds live session cookies and freshly issued tokens. It all goes in one
+# directory that is removed on the way out, whatever happens.
+#
+# A run killed with SIGKILL cannot clean up after itself, since that signal
+# cannot be trapped, so each run first sweeps away leftovers from earlier ones.
+# Only this script's own directories are touched, and only once they have been
+# untouched for an hour, so a concurrent run is never disturbed.
+umask 077
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'request-tree-*' -uid "$(id -u)" -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/request-tree-XXXXXXXX")"
+JAR="$WORK/cookies"
+: > "$JAR"
+
+CLEANED=0
+cleanup() {
+  [ "$CLEANED" = 1 ] && return 0
+  CLEANED=1
+  if [ "${KEEP_RESPONSES:-0}" = "1" ]; then
+    printf '\nresponses kept in %s\n' "$WORK" >&2
+    printf 'they hold live cookies and tokens -- delete them when you are done\n' >&2
+    return 0
+  fi
+  rm -rf "$WORK"
+}
+# `exit` inside the signal traps runs the EXIT trap, so cleanup happens once.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+if [ "${KEEP_RESPONSES:-0}" = "1" ]; then
+  echo "responses: $WORK (kept -- they contain live credentials)"
+else
+  echo "responses: $WORK (deleted when this script exits)"
+fi
+
 DIVERGED=0
 
 # Compare what a step returned with what the capture recorded. A replay that has
@@ -151,6 +188,7 @@ check() {
 }
 '''
 
+
 _EPILOGUE = r'''
 if [ "$DIVERGED" = 1 ]; then
   cat >&2 <<'NOTE'
@@ -164,10 +202,13 @@ from it. The usual causes, in order of likelihood:
 
 A step that reports "curl exited 56" usually means the server closed the TLS
 connection without a close_notify, which OpenSSL 3.x treats as an error. If the
-step also reported an HTTP status then the response did arrive; compare the body
-under the responses directory against the capture to see whether it is complete.
-The responses are saved under the directory printed above; comparing one against
-the same step in the capture usually makes it obvious which it was.
+step also reported an HTTP status then the response did arrive.
+
+The saved responses would usually say which of these it was, but they are
+deleted on exit because they hold live cookies and tokens. To keep them:
+
+    KEEP_RESPONSES=1 ./this-script.sh
+
 NOTE
 fi
 '''
@@ -314,10 +355,7 @@ def as_curl_script(
         # Deliberately not -e: a failing step should be reported and the run
         # continue, so you can see how far the chain actually gets.
         "set -uo pipefail",
-        'JAR="$(mktemp)"',
-        'WORK="$(mktemp -d)"',
-        'echo "cookie jar: $JAR"',
-        'echo "responses:  $WORK"',
+        _WORKSPACE,
     ]
     if not login and len(steps) > 1:
         lines += [
@@ -325,7 +363,7 @@ def as_curl_script(
             'echo "WARNING: this chain contains no login; see the note at the top of this script." >&2',
             'echo >&2',
         ]
-    lines += [_PRELUDE, _GRAB]
+    lines += [_GRAB]
 
     for step, node in enumerate(steps):
         entry = graph.entries[node]

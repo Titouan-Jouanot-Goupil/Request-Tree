@@ -205,6 +205,22 @@ def test_no_extraction_falls_back(server, tmp_path):
     assert "could not re-extract" not in result.stderr, result.stderr
 
 
+def test_a_successful_run_leaves_no_credentials_behind(server, tmp_path):
+    """The cleanup tests use a chain that cannot connect. This one actually
+    completes, with real cookies written to the jar, and must still clean up."""
+    import glob
+    import re
+
+    _, result, _ = run_chain(server, tmp_path)
+    assert result.returncode == 0
+
+    match = re.search(r"responses: (\S+)", result.stdout)
+    assert match, result.stdout
+    workspace = match.group(1)
+    assert "request-tree-" in workspace
+    assert not glob.glob(workspace), f"{workspace} survived the run"
+
+
 def test_a_server_that_rejects_the_session_is_reported_as_divergence(server, tmp_path):
     """What actually happened here: the replay cannot sign in, so the server
     answers differently and the script has to say where it went wrong rather
