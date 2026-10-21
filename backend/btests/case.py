@@ -75,6 +75,13 @@ class ReplayExpectation:
     #: capture passed through pages this chain does not visit. Divergent HTTP
     #: statuses are never normal. Set False to make the notes fatal too.
     tolerate_absent_fields: bool = True
+    #: field name -> why this particular one is expected to be missing, and why
+    #: the captured value does instead.
+    #:
+    #: Without this every note reads the same, and a reader cannot tell a known
+    #: quirk from something new. A note that is not listed here is reported as
+    #: unexplained, which makes it visible the first time it happens.
+    known_notes: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

@@ -41,7 +41,7 @@ _ABSENT = re.compile(r"^note: (\S+) is not in the response", re.M)
 #: A value that is there, named, and still unreadable -- a gap in this project's
 #: extractor rather than a change upstream, so this one is ours to fix.
 _UNPARSEABLE = re.compile(r"^warning: (\S+) is named in", re.M)
-_CURL_FAILED = re.compile(r"^step (\d+): curl exited (\d+)", re.M)
+_CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
 
 
 # ---------------------------------------------------------------- helpers
@@ -365,12 +365,19 @@ def replay(context, case: CaptureCase) -> None:
         )
 
         absent = _ABSENT.findall(run.stderr)
+        explained = dict(case.replay.known_notes)
+        unexplained = [name for name in absent if name not in explained]
         for name in absent:
             report.check(
                 WARN if case.replay.tolerate_absent_fields else FAIL,
                 f"{name} is not in the live response",
-                "normal when the capture passed through pages this chain skips, or "
-                "when the page builds the value in script",
+                explained.get(name, "not expected for this case -- worth a look"),
+            )
+        if unexplained:
+            report.note(
+                f"{len(unexplained)} of these are new to this case: "
+                f"{', '.join(unexplained)}. Once you know why, record it in the "
+                f"case's known_notes so the next reader does not have to find out."
             )
         if absent and not case.replay.tolerate_absent_fields:
             context.expect(
@@ -389,12 +396,23 @@ def replay(context, case: CaptureCase) -> None:
             f"`grab` has no pattern for {', '.join(unparseable[:6])}",
             blame="code",
         )
-        for number, code in _CURL_FAILED.findall(run.stderr):
+        # The script already establishes whether the response arrived, so repeat
+        # its verdict rather than guessing at one here.
+        for number, verdict in _CURL_FAILED.findall(run.stderr):
+            arrived = "the response arrived" in verdict
             report.check(
-                WARN,
-                f"curl exited {code} on step {number}",
-                "56 is a TLS close without close_notify; the response may still have arrived",
+                WARN if arrived else FAIL,
+                f"step {number}: {verdict}",
+                "" if arrived else "the step did not complete",
             )
+            if not arrived:
+                context.expect(
+                    False,
+                    f"step {number} completed",
+                    verdict,
+                    blame="upstream",
+                    counted=False,
+                )
 
         match = _WORKSPACE.search(run.stdout)
         if not match:

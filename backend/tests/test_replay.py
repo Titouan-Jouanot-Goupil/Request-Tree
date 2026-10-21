@@ -143,6 +143,43 @@ def grab(load, tmp_path, name, fallback, *, body="", headers=""):
 
 
 @needs_bash
+def test_a_curl_failure_reports_how_far_the_step_got(load, tmp_path):
+    """Error 56 after a complete response is routine, and saying "may be
+    truncated" sends the reader hunting for a problem that is not there.
+
+    OpenSSL 3.x treats a TLS connection closed without close_notify as an
+    error, and servers do that after sending a whole response. So the message
+    states the facts -- status and size -- instead of a guess.
+    """
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    helper = re.search(r"^failed\(\) \{.*?^\}", script, re.M | re.S)
+    assert helper, "the script must define the failed helper"
+
+    work = tmp_path / "w"
+    work.mkdir()
+    (work / "step28.code").write_text("200")
+    (work / "step28.body").write_text("x" * 4096)
+    (work / "step07.code").write_text("000")
+    (work / "step07.body").write_text("")
+
+    harness = tmp_path / "run.sh"
+    harness.write_text(
+        f'set -uo pipefail\nWORK="{work}"\n{helper.group(0)}\n'
+        "failed 28 56\nfailed 07 7\nfailed 09 6\n"
+    )
+    done = subprocess.run([BASH, str(harness)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+    arrived, nothing, never_wrote = done.stderr.strip().splitlines()
+    assert arrived == (
+        "step 28: curl exited 56 after HTTP 200 with 4096 bytes -- the response arrived"
+    )
+    # A recorded 000, and a step that wrote nothing at all, are both incomplete.
+    assert nothing.endswith("the request did not complete")
+    assert never_wrote.endswith("the request did not complete")
+
+
+@needs_bash
 def test_grab_reads_an_unquoted_object_key(load, tmp_path):
     """Every JavaScript object literal writes its keys bare."""
     value, _ = grab(

@@ -111,11 +111,36 @@ CASE = CaptureCase(
                 label="not an authorisation error",
             ),
         ),
-        # `grab` reports sessionIdentification_* absent from the live responses:
-        # those fields are built up by portal pages this chain does not visit,
-        # and the captured values are accepted in their place. Expected, noted,
-        # not a failure.
+        # Four values cannot be re-extracted from a live run, for three
+        # different reasons. None is a fault, and none is a secret or a nonce,
+        # so replaying the captured value works -- but a reader deserves to know
+        # which is which, and to notice when a fifth one shows up.
         tolerate_absent_fields=True,
+        known_notes=(
+            (
+                "auth",
+                "built in JavaScript: the page writes "
+                "\"'?auth=' + providerName\", so the value only exists once a "
+                "browser runs that line. A constant provider name, not a secret.",
+            ),
+            (
+                "entityId",
+                "not really a dependency: this is the service provider's entity "
+                "id, which is the site's own base URL, and the engine matched it "
+                "where the portal page happens to link to it. Constant.",
+            ),
+            (
+                "sessionIdentification_Portail",
+                "the live bridge page renders fewer fields than it did when the "
+                "capture was taken -- portal state this chain does not build. A "
+                "group and application identifier, which the server accepts.",
+            ),
+            (
+                "sessionIdentification_118",
+                "same as sessionIdentification_Portail: an application "
+                "identifier the live bridge page no longer prints.",
+            ),
+        ),
     ),
     notes="Credentials are the university account. Needs outbound HTTPS to imtbs-tsp.eu.",
 )

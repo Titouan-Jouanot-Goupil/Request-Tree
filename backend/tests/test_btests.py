@@ -227,6 +227,23 @@ def test_the_stage_recognises_both_of_grabs_verdicts(tmp_path):
     assert stages._UNPARSEABLE.findall(done.stderr) == ["csrf_token"]
 
 
+def test_the_harness_repeats_the_scripts_verdict_on_a_curl_failure():
+    """A complete response is a warning; an incomplete one is a failure.
+
+    The script is the only thing that knows whether a body arrived, so the
+    harness reads its verdict rather than forming its own.
+    """
+    arrived = (
+        "step 28: curl exited 56 after HTTP 200 with 69243 bytes -- the response arrived\n"
+    )
+    incomplete = "step 07: curl exited 7 with no status -- the request did not complete\n"
+    assert stages._CURL_FAILED.findall(arrived) == [
+        ("28", "curl exited 56 after HTTP 200 with 69243 bytes -- the response arrived")
+    ]
+    found = stages._CURL_FAILED.findall(incomplete)
+    assert found and "the response arrived" not in found[0][1]
+
+
 # -------------------------------------------------------------- the mock site
 
 
@@ -283,8 +300,17 @@ def site():
     httpd.server_close()
 
 
-def capture_of(base: str) -> bytes:
-    """A capture of that flow taken earlier, full of stale values."""
+#: In the capture but not in the live login page -- the shape of every
+#: "not in the live response" note the real case reports.
+RETIRED_FIELD = "stale-extra-4b9f2c71e8"
+
+
+def capture_of(base: str, *, retired_field: bool = False) -> bytes:
+    """A capture of that flow taken earlier, full of stale values.
+
+    ``retired_field`` adds a value the capture carried and the live site has
+    since stopped rendering.
+    """
 
     def entry(method, url, status, *, resp=None, set_cookie=None, body="", post=None,
               cookies=None):
@@ -315,17 +341,26 @@ def capture_of(base: str) -> bytes:
             "cache": {}, "timings": {"send": 0, "wait": 5, "receive": 5},
         }
 
+    retired = (
+        f'<input type="hidden" name="extra" value="{RETIRED_FIELD}">'
+        if retired_field
+        else ""
+    )
+    sent = [{"name": "csrf", "value": STALE_CSRF},
+            {"name": "username", "value": CAPTURED_USER},
+            {"name": "password", "value": CAPTURED_PASSWORD}]
+    if retired_field:
+        sent.append({"name": "extra", "value": RETIRED_FIELD})
+
     entries = [
         entry("GET", f"{base}/login", 200, set_cookie="sid=captured-session-value",
               body=f'<form method="post" action="{base}/session">'
-                   f'<input type="hidden" name="csrf" value="{STALE_CSRF}"></form>'),
+                   f'<input type="hidden" name="csrf" value="{STALE_CSRF}">'
+                   f'{retired}</form>'),
         entry("POST", f"{base}/session", 302, cookies=[("sid", "captured-session-value")],
               post={"mimeType": "application/x-www-form-urlencoded",
-                    "text": f"csrf={STALE_CSRF}&username={CAPTURED_USER}"
-                            f"&password={CAPTURED_PASSWORD}",
-                    "params": [{"name": "csrf", "value": STALE_CSRF},
-                               {"name": "username", "value": CAPTURED_USER},
-                               {"name": "password", "value": CAPTURED_PASSWORD}]},
+                    "text": "&".join(f"{p['name']}={p['value']}" for p in sent),
+                    "params": sent},
               resp=[{"name": "Location", "value": f"{base}/week?ticket={STALE_TICKET}"}]),
         entry("GET", f"{base}/week?ticket={STALE_TICKET}", 200,
               cookies=[("sid", "captured-session-value")], body=PAGE),
@@ -456,8 +491,8 @@ def context(tmp_path, monkeypatch):
     return made
 
 
-def write_capture(context, site, name="mock.har") -> CaptureCase:
-    (context.capture_dir / name).write_bytes(capture_of(site))
+def write_capture(context, site, name="mock.har", **kwargs) -> CaptureCase:
+    (context.capture_dir / name).write_bytes(capture_of(site, **kwargs))
     return case_for(name)
 
 
@@ -535,6 +570,49 @@ def test_a_signed_out_site_is_blamed_upstream_not_on_the_code(context, site, mon
     assert {blame for _, _, blame in context.failures} == {"upstream"}
     labels = " ".join(label for label, _, _ in context.failures)
     assert "login page" in labels or "weekday" in labels
+
+
+@pytest.mark.skipif(not (BASH and CURL), reason="needs bash and curl to run a replay")
+def test_a_value_the_live_site_no_longer_renders_is_explained_or_flagged(
+    context, site, monkeypatch
+):
+    """These notes are routine, and that is exactly why they need labelling.
+
+    A field the capture carried and the live site has dropped is normal -- the
+    captured value is replayed and the flow carries on. But four identical
+    "normal when..." lines tell a reader nothing about which is which, and hide
+    the one that is new. So a case explains the ones it knows about, and
+    anything else is called out as unexplained.
+    """
+    import dataclasses as dc
+
+    case = write_capture(context, site, retired_field=True)
+    monkeypatch.setenv("RT_USERNAME", SUPPLIED_USER)
+    monkeypatch.setenv("RT_PASSWORD", SUPPLIED_PASSWORD)
+
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    stages.replay(context, case)
+
+    transcript = context.report.full_text()
+    assert context.failures == [], "a dropped field must not fail the run"
+    assert "extra is not in the live response" in transcript
+    assert "new to this case" in transcript, "an unexplained note must be flagged"
+
+    # Now the case knows about it, and says so instead.
+    context.report.transcript.clear()
+    context.failures = []
+    known = dc.replace(
+        case,
+        replay=dc.replace(
+            case.replay,
+            known_notes=(("extra", "the sign-in page stopped rendering it"),),
+        ),
+    )
+    stages.replay(context, known)
+    retold = context.report.full_text()
+    assert "the sign-in page stopped rendering it" in retold
+    assert "new to this case" not in retold
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")

@@ -196,6 +196,27 @@ check() {
     DIVERGED=1
   fi
 }
+
+# curl exited non-zero. Whether that matters depends entirely on how far it got,
+# so say how far rather than guessing: OpenSSL 3.x reports a TLS connection
+# closed without close_notify as error 56, and some servers do that routinely
+# after sending a complete response. If a status and a body arrived, nothing is
+# missing, and calling it a truncated response sends you looking for a problem
+# that is not there.
+failed() {
+  local n="$1" code="$2" status="" size=0
+  status=$(cat "$WORK/step${n}.code" 2>/dev/null || true)
+  if [ -s "$WORK/step${n}.body" ]; then
+    size=$(wc -c < "$WORK/step${n}.body" 2>/dev/null | tr -d ' ' || echo 0)
+  fi
+  if [ -n "$status" ] && [ "$status" != "000" ]; then
+    printf 'step %s: curl exited %s after HTTP %s with %s bytes -- the response arrived\n' \
+      "$n" "$code" "$status" "$size" >&2
+  else
+    printf 'step %s: curl exited %s with no status -- the request did not complete\n' \
+      "$n" "$code" >&2
+  fi
+}
 '''
 
 
@@ -210,9 +231,9 @@ from it. The usual causes, in order of likelihood:
   * the server treats curl differently from a browser (User-Agent, TLS, or a
     header this script does not replay)
 
-A step that reports "curl exited 56" usually means the server closed the TLS
-connection without a close_notify, which OpenSSL 3.x treats as an error. If the
-step also reported an HTTP status then the response did arrive.
+A step that reports "curl exited 56" means the server closed the TLS connection
+without a close_notify, which OpenSSL 3.x treats as an error. That line says
+whether a status and a body arrived anyway; when they did, nothing is missing.
 
 The saved responses would usually say which of these it was, but they are
 deleted on exit because they hold live cookies and tokens. To keep them:
@@ -459,8 +480,7 @@ def as_curl_script(
         lines.extend(f"  {flag} \\" for flag in flags[:-1])
         lines.append(
             f'  {flags[-1]} > "$WORK/step{human:02d}.code" '
-            f"|| printf 'step {human:02d}: curl exited %s -- the response may be "
-            f"truncated\\n' \"$?\" >&2"
+            f'|| failed {human:02d} "$?"'
         )
         expected = entry.status if entry.status else "000"
         label = f"{entry.method} {entry.path}"
