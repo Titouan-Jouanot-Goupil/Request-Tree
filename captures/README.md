@@ -1,0 +1,36 @@
+# captures/
+
+Real `.har` captures used by the **tests métiers** (`backend/btests/`).
+
+Nothing in here is committed. A capture of a real session carries live session
+cookies, bearer tokens, SAML assertions and — because browsers do not reliably
+scrub them — the password that was typed into the login form. `.gitignore`'s
+`*.har` rule covers this directory, and `.dockerignore` keeps it out of every
+image. The test runner reads it through a read-only bind mount instead.
+
+So a fresh clone has an empty `captures/` directory, and every business case
+whose capture is absent **skips** with a message naming the file it wanted. That
+is deliberate: the suite still runs, and nothing fails just because the capture
+is not on this machine.
+
+## Adding a capture
+
+1. Capture it. The app's own guide covers this properly — open the website and
+   click **How to capture a good .har**. In short: clear the site's cache and
+   cookies entirely, open the inspector, turn on persistent logs, sign in, then
+   click through to the page you care about one request at a time, avoiding
+   `target="_blank"` navigations. Then export the whole log.
+2. Drop it in here with a short, shell-safe name: `agenda-si-etudiants.har`,
+   not `example.com_Archive [26-10-20 14-28-28].har`.
+3. Copy `backend/btests/cases/10_agenda.py` to a new `cases/20_<name>.py` and
+   fill in the measured numbers. The comments in that file say where each one
+   comes from and how to obtain it for a new capture:
+
+       cd backend && python -m app.analyze_cli ../captures/<name>.har \
+           --target-match /the/page/you/want
+
+   prints the root label, the hop count and the ancestor count to put in the
+   case, and the chain it found.
+
+`backend/tests/conftest.py` also picks up captures from here, so the regression
+tests in `test_real_capture.py` run against them rather than skipping.

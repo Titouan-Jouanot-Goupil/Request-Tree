@@ -1,0 +1,508 @@
+"""Tests for the tests metiers harness itself (`backend/btests/`).
+
+The harness is the thing that will be trusted to say whether a release works, so
+it needs the same scrutiny as the code it checks. Two parts matter most:
+
+* **redaction**, because its output is meant to be pasted into a chat, and
+* **the replay stage**, because that is where credentials, a live server and a
+  generated script meet, and the only part that cannot be re-run safely by hand.
+
+The replay stage is exercised against a local mock site, so it is covered with
+no network, no real credentials and no dependence on any remote service staying
+up.
+"""
+import dataclasses
+import json
+import os
+import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from btests import runner, stages
+from btests.case import CaptureCase, CaptureExpectation, ReplayExpectation, Target, TreeExpectation
+from btests.redact import Redactor
+from btests.report import Report
+from btests.shape import absent, contains, contains_all, count_at_least, extract
+
+BASH = shutil.which("bash")
+CURL = shutil.which("curl")
+
+FRESH_CSRF = "csrf-fresh-9f3a1b7c4d2e8f06"
+FRESH_TICKET = "ST-fresh-7c4d2e8f0611a9b3"
+STALE_CSRF = "csrf-stale-a7f3c91e4b28d650"
+STALE_TICKET = "ST-stale-6b2e8d71f0a94c35"
+CAPTURED_USER = "alice"
+CAPTURED_PASSWORD = "hunter2ZZ"
+SUPPLIED_USER = "the-real-account"
+SUPPLIED_PASSWORD = "the-real-password"
+
+#: A page shaped like a weekly schedule, so the marker DSL has something real to
+#: check. Same structure as the agenda case looks for, minus the French.
+PAGE = (
+    "<html><head><title>Timetable</title></head><body>"
+    '<form name="formul" action="Week.asp" method="post">'
+    "<table>"
+    "<tr><td>Monday</td><td>Tuesday</td><td>Wednesday</td>"
+    "<td>Thursday</td><td>Friday</td></tr>"
+    "<tr><td onmouseover=\"Event('1')\">Maths</td>"
+    "<td onmouseover=\"Event('2')\">Physics</td></tr>"
+    "</table><span>Total: 4H30mn</span></form></body></html>"
+)
+LOGIN_PAGE = '<html><form action="/session"><input name="password" type="password"></form></html>'
+
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+
+
+# ------------------------------------------------------------------ redaction
+
+
+def test_registered_literals_never_survive():
+    redact = Redactor()
+    redact.literal(CAPTURED_PASSWORD, "pw")
+    out = redact.text(f"password={CAPTURED_PASSWORD}&next=1")
+    assert CAPTURED_PASSWORD not in out
+    assert redact.audit(out) == []
+
+
+def test_audit_reports_a_leak_rather_than_hiding_it():
+    redact = Redactor()
+    redact.literal(CAPTURED_PASSWORD, "pw")
+    # A path that bypassed text(), which is exactly what the audit exists for.
+    assert redact.audit(f"oops {CAPTURED_PASSWORD}") == ["pw of 9 chars"]
+
+
+def test_the_same_secret_reads_the_same_way_twice_in_one_run():
+    """So a reader can tell that step 2 sent what step 1 extracted."""
+    redact = Redactor()
+    once = redact.text(f"ticket={FRESH_TICKET}")
+    twice = redact.text(f"ticket={FRESH_TICKET}")
+    assert once == twice and FRESH_TICKET not in once
+
+
+def test_two_runs_cannot_be_correlated():
+    """The salt is per-run, so a transcript cannot confirm a guessed secret."""
+    first = Redactor().text(f"ticket={FRESH_TICKET}")
+    second = Redactor().text(f"ticket={FRESH_TICKET}")
+    assert first != second
+
+
+def test_what_a_reader_needs_is_left_alone():
+    """Over-redaction makes a transcript useless, which is its own failure."""
+    redact = Redactor()
+    readable = [
+        "https://cas.example.org/cas/login?service=https%3A%2F%2Fapp.example.org",
+        "step 07: HTTP 302 POST /idp/profile/SAML2/Redirect/SSO",
+        "note: sessionIdentification_118 is absent from the response",
+        "build 4cce4289f667 | sourceSha 02cc5c0999e5e16b | python 3.12.8",
+        'class="GEDcellsouscategorie"  shib_idp_session  ASPSESSIONIDQATCRCAS',
+        "Lundi Mardi Mercredi Jeudi Vendredi Samedi Dimanche",
+    ]
+    for line in readable:
+        assert redact.text(line) == line, line
+
+
+def test_secrets_are_redacted_wherever_they_appear():
+    redact = Redactor()
+    for line, secret in [
+        (f"SAMLResponse={'PHNhbWwycDpSZXNwb25zZQ' * 3}", "PHNhbWwycDpSZXNwb25zZQ"),
+        ("Set-Cookie: sid=9f3a1b7c4d2e8f06a1b7; Path=/", "9f3a1b7c4d2e8f06a1b7"),
+        (f"  TICKET={FRESH_TICKET}", FRESH_TICKET),
+        ("token=aec51fa8-ab7f-4c69-8f22-fe5349b2e4", "aec51fa8-ab7f-4c69-8f22"),
+    ]:
+        assert secret not in redact.text(line), line
+
+
+def test_a_kept_value_is_exempt_but_cannot_shelter_a_secret():
+    redact = Redactor()
+    redact.literal("s3cret-value-here", "pw")
+    redact.keep("Linux-7.0.0-38-generic-x86_64-with-glibc2.43")
+    out = redact.text("Linux-7.0.0-38-generic-x86_64-with-glibc2.43 and s3cret-value-here")
+    assert "Linux-7.0.0-38-generic-x86_64-with-glibc2.43" in out
+    assert "s3cret-value-here" not in out
+
+
+# ------------------------------------------------------------ target and shape
+
+
+def test_the_target_is_resolved_by_path_not_by_substring():
+    """The trap the real capture sets.
+
+    `/Eplug/Agenda/Agenda.asp` appears inside the *query* of a redirector two
+    requests earlier, so a substring match picks the wrong request -- a
+    different URL with a different chain.
+    """
+    entries = [
+        {"id": 303, "path": "/commun/aspxtoasp.aspx", "method": "GET", "status": 200,
+         "url": "https://x/commun/aspxtoasp.aspx?url=/Eplug/Agenda/Agenda.asp&t=1"},
+        {"id": 305, "path": "/Eplug/Agenda/Agenda.asp", "method": "GET", "status": 200,
+         "url": "https://x/Eplug/Agenda/Agenda.asp?token=1"},
+    ]
+    found = stages.resolve_target(entries, Target(path="/Eplug/Agenda/Agenda.asp"))
+    assert found == 305
+
+
+def test_an_unresolvable_target_says_where_the_path_did_turn_up():
+    entries = [
+        {"id": 1, "path": "/go", "method": "GET", "status": 200,
+         "url": "https://x/go?url=/the/page"},
+    ]
+    with pytest.raises(LookupError) as error:
+        stages.resolve_target(entries, Target(path="/the/page"))
+    assert "/go" in str(error.value)
+
+
+def test_shape_checks_say_what_was_missing():
+    outcome = contains_all(WEEKDAYS, label="weekdays").run(PAGE.replace("Friday", "X"))
+    assert not outcome.ok
+    assert "4/5" in outcome.detail and "Friday" in outcome.detail
+
+
+def test_anti_markers_catch_a_login_page_answering_200():
+    assert absent('name="password"', why="bounced to login").run(PAGE).ok
+    assert not absent('name="password"', why="bounced to login").run(LOGIN_PAGE).ok
+
+
+def test_an_extract_reports_a_value_and_never_fails():
+    outcome = extract(r"Total:\s*([^<]+)", label="hours").run("nothing here")
+    assert outcome.ok and outcome.advisory
+
+
+# ------------------------------------------------------------------ discovery
+
+
+def test_the_shipped_cases_all_load():
+    rows = runner.catalogue()
+    assert {identity for identity, _, _ in rows} >= {"server", "agenda"}
+    assert runner.discover(only=["agenda"]), "the reference case produces stages"
+
+
+def test_only_selects_one_case():
+    titles = [stage.title for stage in runner.discover(only=["agenda"])]
+    assert titles and all("agenda" in title for title in titles)
+
+
+# -------------------------------------------------------------- the mock site
+
+
+class Site(BaseHTTPRequestHandler):
+    received: dict = {}
+    #: Answer the sign-in with a login page instead, as a signed-out site does.
+    signed_out: bool = False
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body=b"", headers=()):
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/login":
+            body = (
+                f'<html><form method="post" action="/session">'
+                f'<input type="hidden" name="csrf" value="{FRESH_CSRF}">'
+                f"</form></html>"
+            ).encode()
+            self._send(200, body, [("Content-Type", "text/html"),
+                                   ("Set-Cookie", "sid=server-issued-session; Path=/")])
+        elif url.path == "/week":
+            Site.received["ticket"] = parse_qs(url.query).get("ticket", [""])[0]
+            page = LOGIN_PAGE if Site.signed_out else PAGE
+            self._send(200, page.encode(), [("Content-Type", "text/html")])
+        else:
+            self._send(404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        form = parse_qs(self.rfile.read(length).decode())
+        Site.received["username"] = form.get("username", [""])[0]
+        Site.received["password"] = form.get("password", [""])[0]
+        self._send(302, headers=[("Location", f"/week?ticket={FRESH_TICKET}")])
+
+
+@pytest.fixture
+def site():
+    Site.received = {}
+    Site.signed_out = False
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def capture_of(base: str) -> bytes:
+    """A capture of that flow taken earlier, full of stale values."""
+
+    def entry(method, url, status, *, resp=None, set_cookie=None, body="", post=None,
+              cookies=None):
+        headers = list(resp or [])
+        jar = []
+        if set_cookie:
+            headers.append({"name": "Set-Cookie", "value": f"{set_cookie}; Path=/"})
+            name, _, value = set_cookie.partition("=")
+            jar = [{"name": name, "value": value}]
+        return {
+            "startedDateTime": "2026-10-20T10:00:00.000+02:00", "time": 10,
+            "request": {
+                "method": method, "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Content-Type",
+                             "value": "application/x-www-form-urlencoded"}] if post else [],
+                "cookies": [{"name": n, "value": v} for n, v in (cookies or [])],
+                "queryString": [{"name": k, "value": v[0]}
+                                for k, v in parse_qs(urlparse(url).query).items()],
+                "headersSize": -1, "bodySize": -1,
+                **({"postData": post} if post else {}),
+            },
+            "response": {
+                "status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": headers, "cookies": jar,
+                "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 5, "receive": 5},
+        }
+
+    entries = [
+        entry("GET", f"{base}/login", 200, set_cookie="sid=captured-session-value",
+              body=f'<form method="post" action="{base}/session">'
+                   f'<input type="hidden" name="csrf" value="{STALE_CSRF}"></form>'),
+        entry("POST", f"{base}/session", 302, cookies=[("sid", "captured-session-value")],
+              post={"mimeType": "application/x-www-form-urlencoded",
+                    "text": f"csrf={STALE_CSRF}&username={CAPTURED_USER}"
+                            f"&password={CAPTURED_PASSWORD}",
+                    "params": [{"name": "csrf", "value": STALE_CSRF},
+                               {"name": "username", "value": CAPTURED_USER},
+                               {"name": "password", "value": CAPTURED_PASSWORD}]},
+              resp=[{"name": "Location", "value": f"{base}/week?ticket={STALE_TICKET}"}]),
+        entry("GET", f"{base}/week?ticket={STALE_TICKET}", 200,
+              cookies=[("sid", "captured-session-value")], body=PAGE),
+    ]
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"},
+                               "pages": [], "entries": entries}}).encode()
+
+
+class Adapter:
+    """The Client interface, served by fastapi's in-process test client.
+
+    The stages only ever touch these methods, so this covers the whole stage
+    pipeline without standing up a real socket for the app under test. `Client`
+    itself is exercised by the suite in test_api.py, which drives the same
+    routes.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    class _Answer:
+        def __init__(self, response, seconds=0.0):
+            self.status = response.status_code
+            self.body = response.content
+            self.seconds = seconds
+
+        @property
+        def text(self):
+            return self.body.decode("utf-8", "replace")
+
+        def json(self):
+            return json.loads(self.body)
+
+    def _get(self, path, expect=200):
+        answer = self._Answer(self.inner.get(path))
+        assert answer.status == expect, f"{path} -> {answer.status}: {answer.text[:200]}"
+        return answer
+
+    def upload(self, path, timeout=None):
+        with open(path, "rb") as handle:
+            response = self.inner.post(
+                "/api/sessions", files={"file": (Path(path).name, handle.read(), "application/json")}
+            )
+        answer = self._Answer(response)
+        assert answer.status == 201, answer.text[:300]
+        return answer
+
+    def session(self, sid):
+        return self._get(f"/api/sessions/{sid}")
+
+    def graph(self, sid, target):
+        return self._get(f"/api/sessions/{sid}/graph?target={target}")
+
+    def script(self, sid, target):
+        return self._get(f"/api/sessions/{sid}/path.sh?target={target}")
+
+    def health(self):
+        return self._get("/api/health")
+
+    def diagnostics(self, target=None):
+        return self._get("/api/diagnostics")
+
+    def get(self, path, **kwargs):
+        return self._get(path)
+
+    def drop(self, sid):
+        return self._Answer(self.inner.delete(f"/api/sessions/{sid}"))
+
+
+def case_for(capture_name: str, *, status=200) -> CaptureCase:
+    return CaptureCase(
+        id="mock",
+        title="a synthetic sign-in through to a weekly timetable",
+        capture=capture_name,
+        target=Target(path="/week", pick="last", method="GET"),
+        capture_expect=CaptureExpectation(entry_count=3, creator="Firefox"),
+        tree=TreeExpectation(
+            root_label="credentials submitted",
+            starts_at_login=True,
+            spine_length=2,
+            required=3,
+            ancestors=3,
+            edges=(("token", "ticket"),),
+        ),
+        replay=ReplayExpectation(
+            status=status,
+            shape=(
+                contains_all(WEEKDAYS, label="weekday columns"),
+                contains('action="Week.asp"', label="the timetable form"),
+                count_at_least("Event(", 1, label="scheduled events"),
+                extract(r"Total:\s*([^<]+)", label="hours counted"),
+            ),
+            anti_shape=(
+                absent('name="password"', why="bounced back to the sign-in",
+                       label="not the login page"),
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+def context(tmp_path, monkeypatch):
+    """A Context wired to a throwaway server and a throwaway capture directory."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    import app.config
+    import app.main
+    import app.store
+
+    monkeypatch.setattr(app.config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(app.store, "DATA_DIR", tmp_path / "data")
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+
+    redact = Redactor()
+    report = Report(redact, stream=open(os.devnull, "w"), colour=False)
+    made = runner.Context(
+        Adapter(TestClient(app.main.app)),
+        report,
+        redact,
+        {
+            "capture_dir": str(tmp_path / "captures"),
+            "timeout": 90.0,
+            "allow_prompt": False,
+        },
+    )
+    (tmp_path / "captures").mkdir()
+    return made
+
+
+def write_capture(context, site, name="mock.har") -> CaptureCase:
+    (context.capture_dir / name).write_bytes(capture_of(site))
+    return case_for(name)
+
+
+# --------------------------------------------------------------- the pipeline
+
+
+def test_analyse_and_generate_pass_on_a_well_formed_capture(context, site):
+    case = write_capture(context, site)
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    assert context.failures == [], context.failures
+    assert context.state["credential_vars"] == ["RT_PASSWORD", "RT_USERNAME"]
+    # The capture's own password must not survive into a shareable script.
+    assert CAPTURED_PASSWORD not in context.state["script"]
+
+
+def test_analyse_fails_loudly_when_the_tree_comes_out_the_wrong_shape(context, site):
+    """The 10-vs-28 bug, in miniature: one number moves and nothing else does."""
+    case = write_capture(context, site)
+    wrong = dataclasses.replace(case, tree=TreeExpectation(ancestors=99))
+    stages.analyse(context, wrong)
+    labels = [label for label, _, _ in context.failures]
+    assert labels == ["ancestors is 99"]
+    assert "the chain collapsed" in context.failures[0][1]
+    assert all(blame == "code" for _, _, blame in context.failures)
+
+
+def test_a_missing_capture_skips_with_instructions(context):
+    """A clean clone has no captures, and must still be able to run the suite."""
+    case = case_for("not-here.har")
+    with pytest.raises(runner.Skip) as skipped:
+        stages.analyse(context, case)
+    assert "not-here.har" in str(skipped.value)
+    assert "captures/README.md" in str(skipped.value)
+    assert context.failures == []
+
+
+@pytest.mark.skipif(not (BASH and CURL), reason="needs bash and curl to run a replay")
+def test_the_replay_stage_reaches_the_page_and_cleans_up(context, site, monkeypatch):
+    case = write_capture(context, site)
+    monkeypatch.setenv("RT_USERNAME", SUPPLIED_USER)
+    monkeypatch.setenv("RT_PASSWORD", SUPPLIED_PASSWORD)
+
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    before = set(Path(os.environ.get("TMPDIR", "/tmp")).glob("request-tree-*"))
+    stages.replay(context, case)
+
+    assert context.failures == [], context.failures
+    # The credentials that reached the site are the ones supplied now, not the
+    # ones in the capture.
+    assert Site.received["username"] == SUPPLIED_USER
+    assert Site.received["password"] == SUPPLIED_PASSWORD
+    # And the ticket was re-extracted from the live redirect.
+    assert Site.received["ticket"] == FRESH_TICKET
+    # Nothing left in /tmp, and nothing secret in the transcript.
+    assert set(Path(os.environ.get("TMPDIR", "/tmp")).glob("request-tree-*")) == before
+    assert context.redact.audit(context.report.full_text()) == []
+    assert SUPPLIED_PASSWORD not in context.report.full_text()
+
+
+@pytest.mark.skipif(not (BASH and CURL), reason="needs bash and curl to run a replay")
+def test_a_signed_out_site_is_blamed_upstream_not_on_the_code(context, site, monkeypatch):
+    """A 200 carrying a login page is the failure this suite exists to catch."""
+    case = write_capture(context, site)
+    monkeypatch.setenv("RT_USERNAME", SUPPLIED_USER)
+    monkeypatch.setenv("RT_PASSWORD", SUPPLIED_PASSWORD)
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    Site.signed_out = True
+
+    stages.replay(context, case)
+
+    assert context.failures, "a login page must not pass as a result"
+    assert {blame for _, _, blame in context.failures} == {"upstream"}
+    labels = " ".join(label for label, _, _ in context.failures)
+    assert "login page" in labels or "weekday" in labels
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_replay_skips_rather_than_fails_without_credentials(context, site, monkeypatch):
+    case = write_capture(context, site)
+    monkeypatch.delenv("RT_USERNAME", raising=False)
+    monkeypatch.delenv("RT_PASSWORD", raising=False)
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    with pytest.raises(runner.Skip) as skipped:
+        stages.replay(context, case)
+    assert "RT_PASSWORD" in str(skipped.value)
+    assert context.failures == []

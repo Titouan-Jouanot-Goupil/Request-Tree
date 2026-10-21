@@ -1,0 +1,67 @@
+# Tests metiers -- the acceptance suite. Separate from compose.yml on purpose:
+# production must never be able to launch these.
+#
+#   docker compose -f compose.test.yml build
+#   docker compose -f compose.test.yml run --rm tests
+#   docker compose -f compose.test.yml down -v
+#
+# `run` (not `up`) because the suite asks for credentials at the terminal and
+# needs a TTY. It starts the server first, waits for its healthcheck, runs once
+# and exits with a verdict; `down -v` then stops the server.
+#
+# This file is not swarm-safe and does not need to be: depends_on, bind mounts
+# and a read-only root filesystem are all fine for a one-shot local run.
+name: request-tree-test
+
+services:
+  # The image that is about to ship, unmodified. Not published on a host port:
+  # the runner reaches it over the compose network, so this can run alongside a
+  # live instance without touching its port or its volume.
+  app:
+    build:
+      context: .
+      target: runtime
+    image: request-tree:latest
+    environment:
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-256}"
+      SESSION_RETENTION_DAYS: "0"
+    # Captures uploaded during a test are session data, not fixtures. On a tmpfs
+    # they cannot reach the production `sessions` volume and they are gone the
+    # moment the container stops -- "used here and forgotten afterwards" has to
+    # hold for the server side too, not just for the credentials.
+    tmpfs:
+      - /data:mode=1777
+
+  tests:
+    build:
+      context: .
+      target: btest
+    image: request-tree-tests:latest
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      RT_BASE_URL: "http://app:8080"
+      RT_CAPTURE_DIR: "/captures"
+      # Seconds a single replay script may take. The real SSO chain is ~28
+      # requests against a remote server.
+      RT_TIMEOUT: "${RT_TIMEOUT:-300}"
+      # Normally left unset: the suite prompts. Set them for an unattended
+      # re-run, knowing they will sit in your shell history.
+      RT_USERNAME: "${RT_USERNAME:-}"
+      RT_PASSWORD: "${RT_PASSWORD:-}"
+    # The prompt needs a terminal. `docker compose run` provides one; these keep
+    # it working if the service is started some other way.
+    stdin_open: true
+    tty: true
+    # Nothing this run produces should outlive it. The only writable path is a
+    # tmpfs, which is also where the replay script and its saved responses go --
+    # so the cookie jar and every live token stay in RAM and die with the
+    # container, even if the run is killed.
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    volumes:
+      # Read-only: a capture holds live credentials and the suite has no business
+      # writing to it. Absent captures make their cases skip, not fail.
+      - ./captures:/captures:ro

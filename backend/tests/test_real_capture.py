@@ -1,7 +1,7 @@
 """Regression tests against the real capture, when it is present.
 
 The capture is not vendored: it holds live credentials. These tests read it from
-the project root and skip when it is absent, so CI stays green without it.
+``captures/`` and skip when it is absent, so CI stays green without it.
 """
 import copy
 import json
@@ -13,13 +13,17 @@ import pytest
 from app import har
 from app.graph import DependencyGraph, build_view
 
-#: The capture lives in the project root, deliberately outside fixtures.
+#: The capture lives in ``captures/``, deliberately outside fixtures. The project
+#: root is still searched: that is where this project's capture lived before
+#: ``captures/`` existed, and a stray one there should not go unnoticed.
+_PROJECT = Path(__file__).resolve().parents[2]
 REAL_HAR = next(
-    iter(sorted(Path(__file__).resolve().parents[2].glob("*.har"))), None
+    iter(sorted([*_PROJECT.glob("*.har"), *(_PROJECT / "captures").glob("*.har")])),
+    None,
 )
 
 pytestmark = pytest.mark.skipif(
-    REAL_HAR is None, reason="no real capture in the project root"
+    REAL_HAR is None, reason="no real capture in captures/ or the project root"
 )
 
 

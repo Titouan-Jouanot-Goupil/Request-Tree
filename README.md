@@ -26,7 +26,7 @@ turns that list into a dependency graph and highlights the minimal path.
 ### Prod
 
 ```bash
-docker compose up -f compose.yml -f compose.prod.yml -d --build
+docker compose -f compose.yml -f compose.prod.yml up -d --build
 ```
 
 Then open <http://localhost:8080> and drop in a `.har`.
@@ -43,7 +43,7 @@ mounts, no top-level `restart:`. Build first — `docker stack deploy` ignores
 
 ```bash
 docker compose build
-docker stack deploy -c docker-compose.yml request-tree
+docker stack deploy -c compose.yml request-tree
 ```
 
 For a multi-node swarm, push `request-tree:latest` to a registry your nodes can
@@ -84,9 +84,60 @@ cd backend && ../.venv/bin/python -m pytest
 ```
 
 The suite runs on synthetic fixtures in `backend/tests/fixtures/`. Tests in
-`test_real_capture.py` additionally run against any `.har` in the project root
-and skip when there is none — captures are never committed, since they can
-contain live credentials (`.gitignore` enforces this).
+`test_real_capture.py` additionally run against any `.har` in `captures/` and
+skip when there is none — captures are never committed, since they can contain
+live credentials (`.gitignore` enforces this).
+
+## Tests métiers
+
+Unit tests prove the pieces work. These prove the **product** works: they drive
+the image that is about to ship, end to end, against a real capture — upload it,
+build the tree for the request that matters, generate the replay script, ask for
+credentials at the terminal, run it against the live site, and check that what
+comes back is the page you actually wanted rather than a login form answering
+200.
+
+```bash
+docker compose -f compose.test.yml build
+docker compose -f compose.test.yml run --rm tests
+docker compose -f compose.test.yml down -v
+```
+
+The server is `request-tree:latest` unmodified; the runner is a third Dockerfile
+stage built `FROM` it, adding only curl and the harness. Production never runs
+these — `compose.yml` pins `target: runtime`.
+
+Put your capture in `captures/` (see the README there). A case whose capture is
+absent skips, so this works on a clean clone and the suite does not depend on
+any one site staying up.
+
+The output is one redacted transcript, written to be read and pasted: every call
+with its status and timing, every check with the value found beside the value
+expected, the whole chain, and the full replay log. Secrets become
+`<kind:length:hash>`, salted per run, so you can still tell that the ticket
+extracted at step 14 is the one sent at step 15 without the value appearing
+anywhere. Credentials are prompted for, held in memory, passed to the script's
+environment, and gone when the container exits; `/tmp` in both containers is a
+tmpfs, so the cookie jar and the saved responses never touch a disk.
+
+The exit code says who to look at:
+
+| code | meaning |
+| --- | --- |
+| 0 | everything passed |
+| 1 | a regression **in this project** — the offline stages analyse a stored capture, so these are deterministic |
+| 2 | the live site no longer matches the capture, or this machine has no network, credentials or capture |
+| 3 | the harness itself, including a redaction leak |
+
+```bash
+cd backend && python -m btests --list              # what cases exist
+python -m btests --only agenda --no-credentials     # offline stages only
+```
+
+Adding a case means dropping a `.har` into `captures/` and copying
+`backend/btests/cases/10_agenda.py` — the capture, the target, the expected tree
+shape and the page markers are all declarations in that one file. The harness
+never needs to change.
 
 Analyse without the UI:
 
@@ -105,6 +156,10 @@ backend/app/
   store.py        persistence on the volume
   replay.py       export a chain as a curl script or a .har
   main.py         FastAPI app, serves the API and the built frontend
+backend/btests/       tests metiers: the acceptance suite (see "Tests metiers")
+  case.py             what a case declares; stages.py expands it
+  redact.py           obfuscation, and the audit that proves it worked
+  cases/              one file per capture -- the only site-specific code
 frontend/src/
   components/Timeline.tsx       waterfall, windowed for large captures
   components/RequestTree.tsx    the DAG, via React Flow; also places edge labels

@@ -11,7 +11,12 @@
 # ignores `deploy` and uses `restart:`. Both are set so either works.
 services:
   request-tree:
-    build: .
+    # `target` is pinned because the Dockerfile has a third stage after this one
+    # -- the tests-metiers runner. Without it, `docker compose build` would build
+    # the last stage and tag the test image as request-tree:latest.
+    build:
+      context: .
+      target: runtime
     image: request-tree:latest
     ports:
       - "${PUBLISH_HOST:-127.0.0.1}:${PUBLISH_PORT:-8080}:8080"

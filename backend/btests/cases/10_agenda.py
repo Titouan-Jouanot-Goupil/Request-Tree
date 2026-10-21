@@ -1,0 +1,121 @@
+"""The reference case: an SSO flow followed all the way to a schedule page.
+
+This is the template. To add a capture, copy this file to `20_<yourname>.py`,
+drop the `.har` into `captures/`, and replace the declarations below. Nothing
+else needs to change -- the harness reads this and does the rest.
+
+To get the numbers for a new capture, ask the analyser:
+
+    cd backend && python -m app.analyze_cli ../captures/<name>.har \\
+        --target-match /the/page/you/want
+
+It prints the root label, the hop count, the ancestor count and the chain it
+found. Then pick the page markers by looking at the captured response body of
+the target request -- in the website, select it and read the Response tab.
+
+If the site is retired or the account is gone, set `enabled=False` rather than
+deleting the file: the declarations are a record of what the flow used to be.
+Set `replayable=False` to keep the offline analysis and drop only the live run.
+
+----
+
+The flow: CAS form login -> Shibboleth SAML2 (POST binding) -> ASP.NET session
+-> an OpenPortal `.asp` page carrying the week's schedule. 356 requests, of which
+28 are mandatory and 13 form the chain.
+
+Every number here was measured, and each one has caught a real regression:
+
+  spine_length  13   a shortest-path walk collapses this to 2, because a
+                     session cookie set early creates a cheap edge to the end.
+  ancestors     28   this read 10 on one machine and 28 on another for weeks.
+                     The cause was a bare trailing `?` in a redirect URL, which
+                     Python 3.12's urljoin keeps and 3.14's drops. Nothing else
+                     in the output moved, which is what made it so hard to find.
+  the edges          the SAMLResponse token lives in the body of an aborted
+                     request (status 0, no mime type). Gating body scanning on a
+                     textual mime type silently deletes the entire SSO hop.
+"""
+from __future__ import annotations
+
+from ..case import CaptureCase, CaptureExpectation, ReplayExpectation, Target, TreeExpectation
+from ..shape import absent, contains, contains_all, count_at_least, extract, matches
+
+#: The schedule is a weekly grid, so every day heads a column. Structural, and
+#: independent of the date -- which matters, because a live run shows the current
+#: week and the capture is from whenever it was taken.
+WEEKDAYS = ("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche")
+
+CASE = CaptureCase(
+    id="agenda",
+    title="CAS -> Shibboleth SAML2 -> ASP.NET, through to the schedule page",
+    capture="agenda-si-etudiants.har",
+    target=Target(
+        # Path-exact, not a URL substring: "/Eplug/Agenda/Agenda.asp" also
+        # appears inside the query of the aspxtoasp.aspx redirector two requests
+        # earlier, and that is a different request with a different chain.
+        path="/Eplug/Agenda/Agenda.asp",
+        pick="last",
+        method="GET",
+        expect_index=305,
+    ),
+    capture_expect=CaptureExpectation(entry_count=356, creator="Firefox"),
+    tree=TreeExpectation(
+        root_label="credentials submitted",
+        starts_at_login=True,
+        spine_length=13,
+        required=28,
+        ancestors=28,
+        edges=(
+            # The Shibboleth session the IdP grants after the password is accepted.
+            ("cookie", "shib_idp_session"),
+            # The assertion that carries that login over to the service provider.
+            ("token", "SAMLResponse"),
+        ),
+    ),
+    replay=ReplayExpectation(
+        status=200,
+        shape=(
+            # The grid itself. Five would be a working week; all seven is this
+            # application's "semaine complete" view.
+            contains_all(WEEKDAYS, label="weekday column headers"),
+            # The view picker, which only a logged-in agenda renders.
+            contains('name="TypVis"', label="the view selector"),
+            contains("Vis-Sem.xsl", label="the week view is the one selected"),
+            # The page's own form and script: proof this is the application and
+            # not a portal shell or an error page.
+            contains('action="Agenda.asp"', label="the agenda form"),
+            contains("Agenda.js", label="the agenda script"),
+            # At least one event. An empty week is legitimate -- a holiday, a
+            # fresh account -- so one is the floor, not a count to match.
+            count_at_least("DetEve(", 1, label="scheduled events"),
+            matches(r"<TABLE[^>]*>", label="a table to lay the week out in"),
+            # Reported, never asserted: these are what make the output readable.
+            extract(r"Compteur temps\s*:\s*([^<]+)", label="hours counted"),
+            extract(r"<title>([^<]*)</title>", label="page title"),
+        ),
+        anti_shape=(
+            # How a lost session actually presents: HTTP 200 with a login form.
+            absent(
+                'name="password"',
+                why="a password field means the replay was bounced back to CAS",
+                label="not the CAS login page",
+            ),
+            absent(
+                'name="SAMLResponse"',
+                why="an unposted assertion means the SSO hand-off never completed",
+                label="not a stranded SAML form",
+            ),
+            absent(
+                "Vous n'avez pas les droits",
+                why="the account reached the portal but not this application",
+                label="not an authorisation error",
+            ),
+        ),
+        # `grab` reports sessionIdentification_* absent from the live responses:
+        # those fields are built up by portal pages this chain does not visit,
+        # and the captured values are accepted in their place. Expected, noted,
+        # not a failure.
+        tolerate_absent_fields=True,
+    ),
+    notes="Credentials are the university account. Needs outbound HTTPS to imtbs-tsp.eu.",
+)

@@ -9,9 +9,23 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 FIXTURES = Path(__file__).parent / "fixtures"
-#: The real capture lives in the project root, not in fixtures: it contains live
-#: credentials. Tests that use it skip when it is absent.
-REAL_HAR = next(iter(sorted(BACKEND.parent.glob("*.har"))), None)
+PROJECT = BACKEND.parent
+
+
+def real_captures(root: Path = PROJECT) -> list[Path]:
+    """Real captures on this machine, newest-looking name last.
+
+    They are never vendored: a capture holds live session cookies and, because
+    browsers do not reliably scrub the login form, the password that was typed
+    into it. ``captures/`` is where the business tests keep them and is the
+    preferred location; the project root is still honoured because that is where
+    this project kept its one capture before ``captures/`` existed.
+    """
+    return sorted([*root.glob("*.har"), *(root / "captures").glob("*.har")])
+
+
+#: Tests that need a real capture skip when there is none.
+REAL_HAR = next(iter(real_captures()), None)
 
 
 @pytest.fixture

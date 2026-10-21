@@ -1,0 +1,464 @@
+"""The three stages every capture case is expanded into.
+
+The split is not arbitrary -- it is a split by *who to blame*:
+
+1. **analyse** and 2. **generate** run entirely against a stored capture. They
+   are offline, deterministic, and repeatable, so a failure in either is a
+   regression in this project. Blame: code.
+3. **replay** talks to the live site. A failure here may be a regression, but it
+   is far more often the site having moved on, or this machine having no network
+   or no credentials. Blame: upstream or environment.
+
+Keeping that distinction visible in the output is most of the value of this
+suite. "ancestors 10, expected 28" and "the university redesigned its login
+page" look identical in a plain pass/fail, and they call for opposite responses.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from app import har
+from app.graph import CREDENTIAL_PARAM, IDENTITY_PARAM
+
+from . import prompt
+from .case import CaptureCase
+from .report import FAIL, PASS, SKIP, WARN
+from .shape import looks_like_html
+
+#: `responses: /tmp/request-tree-xxxx (deleted when this script exits)`
+_WORKSPACE = re.compile(r"^responses: (\S+)", re.M)
+_STEP = re.compile(r"^step (\d+): HTTP (\S+)", re.M)
+_DIVERGED = re.compile(r"^step (\d+): HTTP (\S+).*<-- the capture had (\S+)", re.M)
+#: A value the capture had but the live response does not: the flows differ.
+_ABSENT = re.compile(r"^note: (\S+) is absent", re.M)
+#: A value that is there but none of `grab`'s patterns could parse -- that is a
+#: gap in this project's extractor, not a change upstream.
+_UNPARSEABLE = re.compile(r"^warning: (\S+) appears in", re.M)
+_CURL_FAILED = re.compile(r"^step (\d+): curl exited (\d+)", re.M)
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def register_capture_secrets(context, path: Path) -> int:
+    """Teach the redactor the credentials inside the capture itself.
+
+    Browsers do not reliably scrub the login form on export, so a capture
+    routinely carries the password that was typed into it. That value must never
+    reach the transcript, and it is not one the user typed this time, so nothing
+    else would catch it.
+    """
+    entries, _ = har.parse(path.read_bytes())
+    found = 0
+    for entry in entries:
+        for param in entry.postParams:
+            name = param.get("name") or ""
+            value = (param.get("value") or "").strip()
+            if not value or len(value) < 3:
+                continue
+            if CREDENTIAL_PARAM.search(name):
+                context.redact.literal(value, "captured-pw")
+                found += 1
+            elif IDENTITY_PARAM.search(name):
+                context.redact.literal(value, "captured-user")
+                found += 1
+    context.state["capture_entries"] = len(entries)
+    return found
+
+
+def resolve_target(entries: list[dict], target) -> int:
+    """Index of the request a case points at, by exact path."""
+    hits = [
+        row["id"]
+        for row in entries
+        if row.get("path") == target.path
+        and (target.method is None or row.get("method") == target.method)
+        and (target.status is None or row.get("status") == target.status)
+    ]
+    if not hits:
+        near = sorted({row.get("path", "") for row in entries if target.path in (row.get("url") or "")})
+        raise LookupError(
+            f"no request with path {target.path!r} in this capture"
+            + (f"; the path appears inside the URL of: {', '.join(near[:4])}" if near else "")
+        )
+    return hits[-1] if target.pick == "last" else hits[0]
+
+
+# ------------------------------------------------------------- the stages
+
+
+def analyse(context, case: CaptureCase) -> None:
+    """Upload the capture and check the tree that comes back. Blame: code."""
+    report, client = context.report, context.client
+    path = context.capture_path(case)
+    if not path.is_file():
+        # Not a failure. Captures are never committed -- they hold live
+        # credentials -- so an absent one means "not on this machine", and the
+        # suite has to stay usable without it.
+        raise context.Skip(
+            f"{case.capture} is not in {context.capture_dir}. Put the capture "
+            f"there (see captures/README.md) to run this case."
+        )
+
+    secrets = register_capture_secrets(context, path)
+    report.check(
+        PASS,
+        "capture read and its own credentials registered for redaction",
+        f"{secrets} credential field(s)",
+    )
+
+    answer = client.upload(path, timeout=context.timeout)
+    meta = answer.json()
+    context.state["session"] = meta["id"]
+    report.check(PASS, f"POST /api/sessions -> {answer.status}", f"{answer.seconds:.2f}s")
+    report.field("sourceSha", meta.get("sourceSha"))
+    report.field("entryCount", meta.get("entryCount"), case.capture_expect.entry_count)
+    report.field("creator", f"{meta.get('creator')} {meta.get('creatorVersion')}", case.capture_expect.creator)
+    signals = meta.get("signals") or {}
+    report.field(
+        "signals",
+        f"bodies={signals.get('responseBodies')} referer={signals.get('withReferer')} "
+        f"setCookies={signals.get('setCookies')} initiator={signals.get('withInitiator')}",
+    )
+    for seed in (meta.get("seeds") or [])[:4]:
+        report.note(f"seed  #{seed.get('index')}  {seed.get('label')}")
+
+    expect = case.capture_expect
+    if expect.entry_count is not None:
+        context.expect(
+            meta.get("entryCount") == expect.entry_count,
+            "the capture has the expected number of requests",
+            f"{meta.get('entryCount')} != {expect.entry_count} -- a different export?",
+        )
+    if expect.creator:
+        context.expect(
+            expect.creator.lower() in (meta.get("creator") or "").lower(),
+            f"exported by {expect.creator}",
+            f"creator is {meta.get('creator')!r}",
+        )
+
+    detail = client.session(meta["id"]).json()
+    target = resolve_target(detail["entries"], case.target)
+    context.state["target"] = target
+    row = next(entry for entry in detail["entries"] if entry["id"] == target)
+    report.check(PASS, f"target resolved by path == {case.target.path}", f"#{target}")
+    report.field("url", row["url"])
+    report.field("status", f"{row['method']} {row['status']} {row.get('mimeType')}")
+    if case.target.expect_index is not None:
+        context.expect(
+            target == case.target.expect_index,
+            f"the target is still #{case.target.expect_index}",
+            f"resolved to #{target} instead -- the capture may have been re-exported",
+        )
+
+    view = client.graph(meta["id"], target).json()
+    context.state["view"] = view
+    stats = view["stats"]
+    report.check(PASS, f"GET /graph?target={target} -> 200", f"{len(view['nodes'])} nodes drawn")
+
+    tree = case.tree
+    report.field("rootLabel", view["rootLabel"], tree.root_label)
+    report.field("startsAtLogin", view["startsAtLogin"], tree.starts_at_login)
+    report.field("spineLength", stats["spineLength"], tree.spine_length)
+    report.field("required", stats["required"], tree.required)
+    report.field("ancestors", stats["ancestors"], tree.ancestors)
+
+    if tree.root_label is not None:
+        context.expect(
+            view["rootLabel"] == tree.root_label,
+            f"the chain is rooted at {tree.root_label!r}",
+            f"rooted at {view['rootLabel']!r} -- the walk did not reach the login",
+        )
+    if tree.starts_at_login is not None:
+        context.expect(
+            view["startsAtLogin"] == tree.starts_at_login,
+            "the chain starts at the sign-in",
+            f"startsAtLogin is {view['startsAtLogin']}",
+        )
+    for name, wanted in (
+        ("spineLength", tree.spine_length),
+        ("required", tree.required),
+        ("ancestors", tree.ancestors),
+    ):
+        if wanted is None:
+            continue
+        context.expect(
+            stats[name] == wanted,
+            f"{name} is {wanted}",
+            f"{name} is {stats[name]}, expected {wanted} -- "
+            f"{'the chain collapsed' if stats[name] < wanted else 'the graph grew'}",
+        )
+
+    report.note()
+    report.note(f"the chain, {len(view['steps'])} hops from the sign-in to the target:")
+    for step in view["steps"]:
+        kinds = ",".join(sorted({reason["kind"] for reason in step["reasons"]})) or "-"
+        where = f"{step['host']}{step['path']}"
+        report.note(
+            f"  {step['position'] + 1:>2}. #{step['id']:<4} {step['method']:<5} "
+            f"{step['status']:<3} {where[:58]:<58} {step['role']:<15} {kinds}"
+        )
+
+    reasons = [
+        (reason["kind"], reason["why"])
+        for step in view["steps"]
+        for reason in step["reasons"]
+    ]
+    for kind, needle in tree.edges:
+        hit = any(kind == edge_kind and needle in why for edge_kind, why in reasons)
+        context.expect(
+            hit,
+            f"the {kind} edge carrying {needle} is in the chain",
+            f"no {kind} reason mentions {needle} -- that dependency was lost",
+        )
+
+
+def generate(context, case: CaptureCase) -> None:
+    """Fetch the replay script and check it before running it. Blame: code."""
+    report, client = context.report, context.client
+    session, target = context.state["session"], context.state["target"]
+
+    answer = client.script(session, target)
+    script = answer.text
+    context.state["script"] = script
+    steps = script.count("\ncurl \\")
+    grabs = len(re.findall(r'^\w+="\$\(grab ', script, re.M))
+    variables = sorted(set(re.findall(r"RT_[A-Z0-9_]+", script)))
+    context.state["credential_vars"] = variables
+
+    report.check(PASS, f"GET /path.sh?target={target} -> 200", f"{len(script)} bytes")
+    report.field("curl steps", steps, context.state["view"]["stats"]["required"])
+    report.field("dynamic extractions", grabs)
+    report.field("credential variables", " ".join(variables) or "none")
+
+    context.expect(
+        steps == context.state["view"]["stats"]["required"],
+        "the script runs the chain and every request it depends on",
+        f"{steps} curl steps for a required set of "
+        f"{context.state['view']['stats']['required']}",
+    )
+    context.expect(
+        grabs > 0,
+        "values are re-extracted from live responses rather than replayed stale",
+        "no `grab` call in the script: every token would be the captured one",
+    )
+
+    # The script is a file the user may share. Nothing secret may be in it --
+    # not the password from the capture, and not the one typed this run.
+    leaks = context.redact.audit(script)
+    context.expect(
+        not leaks,
+        "no credential from the capture survives in the script",
+        f"found {', '.join(leaks)} in the generated script",
+    )
+
+    bash = shutil.which("bash")
+    if not bash:
+        report.check(SKIP, "bash -n", "no bash on this machine")
+        return
+    workspace = Path(tempfile.mkdtemp(prefix="btests-"))
+    try:
+        path = workspace / "chain.sh"
+        path.write_text(script)
+        path.chmod(0o600)
+        checked = subprocess.run([bash, "-n", str(path)], capture_output=True, text=True)
+        context.expect(
+            checked.returncode == 0,
+            "the generated script is syntactically valid bash",
+            f"bash -n exited {checked.returncode}: {checked.stderr.strip()[:300]}",
+        )
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def replay(context, case: CaptureCase) -> None:
+    """Run the script against the live site. Blame: upstream or environment."""
+    report = context.report
+    script = context.state["script"]
+    variables = context.state["credential_vars"]
+
+    bash, curl = shutil.which("bash"), shutil.which("curl")
+    if not (bash and curl):
+        raise context.Skip(
+            f"needs bash and curl to run a replay; missing "
+            f"{'bash ' if not bash else ''}{'curl' if not curl else ''}".strip()
+        )
+
+    try:
+        credentials = prompt.collect(variables, allow_prompt=context.allow_prompt)
+    except prompt.NoCredentials as error:
+        raise context.Skip(str(error)) from None
+    for value in credentials.values():
+        context.redact.literal(value, "supplied-pw")
+    report.check(
+        PASS,
+        "credentials collected for this run only",
+        f"{len(credentials)} value(s), held in memory and passed by environment",
+    )
+
+    # Everything the script writes -- the cookie jar, every saved response --
+    # lands under this directory, and the container mounts /tmp as a tmpfs, so
+    # none of it touches a disk.
+    workspace = Path(tempfile.mkdtemp(prefix="btests-"))
+    path = workspace / "chain.sh"
+    path.write_text(script)
+    path.chmod(0o700)
+    saved: str | None = None
+    try:
+        environment = {
+            **os.environ,
+            **credentials,
+            # Needed to read the final response; deleted below, whatever happens.
+            "KEEP_RESPONSES": "1",
+            "TMPDIR": str(workspace),
+        }
+        try:
+            run = subprocess.run(
+                [bash, str(path)],
+                capture_output=True,
+                text=True,
+                timeout=context.timeout,
+                env=environment,
+            )
+        except subprocess.TimeoutExpired:
+            raise context.Fail(
+                f"the replay did not finish within {context.timeout:.0f}s "
+                f"(RT_TIMEOUT); the site may be unreachable from this container",
+                blame="environment",
+            ) from None
+        finally:
+            credentials.clear()
+
+        report.check(PASS, "the script ran to completion", f"exit {run.returncode}")
+        report.block("stdout", run.stdout)
+        if run.stderr.strip():
+            report.block("stderr", run.stderr)
+
+        statuses = dict(_STEP.findall(run.stdout + run.stderr))
+        expected_steps = context.state["view"]["stats"]["required"]
+        report.field("steps reported", f"{len(statuses)}", expected_steps)
+        context.expect(
+            len(statuses) == expected_steps,
+            "every step of the chain ran",
+            f"{len(statuses)} of {expected_steps} steps reported a status",
+            blame="upstream",
+        )
+
+        diverged = _DIVERGED.findall(run.stderr)
+        for number, got, wanted in diverged:
+            report.check(
+                FAIL, f"step {number} diverged", f"HTTP {got}, the capture had {wanted}"
+            )
+        context.expect(
+            not diverged,
+            "no step answered differently from the capture",
+            f"{len(diverged)} step(s) diverged: "
+            + ", ".join(f"#{n} got {g} wanted {w}" for n, g, w in diverged[:6]),
+            blame="upstream",
+        )
+
+        for name in _ABSENT.findall(run.stderr):
+            report.check(
+                WARN,
+                f"{name} is absent from the live response",
+                "normal when the capture passed through pages this chain skips",
+            )
+        unparseable = _UNPARSEABLE.findall(run.stderr)
+        for name in unparseable:
+            report.check(FAIL, f"{name} is present but `grab` could not parse it")
+        context.expect(
+            not unparseable,
+            "every value present in a response could be parsed out of it",
+            f"`grab` has no pattern for {', '.join(unparseable[:6])}",
+            blame="code",
+        )
+        for number, code in _CURL_FAILED.findall(run.stderr):
+            report.check(
+                WARN,
+                f"curl exited {code} on step {number}",
+                "56 is a TLS close without close_notify; the response may still have arrived",
+            )
+
+        match = _WORKSPACE.search(run.stdout)
+        if not match:
+            raise context.Fail(
+                "the script did not report where it saved its responses, so the "
+                "final page cannot be read",
+                blame="harness",
+            )
+        saved = match.group(1)
+        final = Path(saved) / f"step{expected_steps:02d}"
+        code = (final.with_suffix(".code").read_text().strip() if final.with_suffix(".code").exists() else "")
+        body = (
+            final.with_suffix(".body").read_text(errors="replace")
+            if final.with_suffix(".body").exists()
+            else ""
+        )
+
+        report.note()
+        report.check(
+            PASS if code == str(case.replay.status) else FAIL,
+            f"the final step returned HTTP {code or '???'}",
+            f"expected {case.replay.status}",
+        )
+        context.expect(
+            code == str(case.replay.status),
+            f"the target request answered {case.replay.status}",
+            f"it answered {code or 'nothing'}",
+            blame="upstream",
+        )
+        report.field("final response", f"{len(body)} bytes  step{expected_steps:02d}.body")
+
+        context.expect(
+            looks_like_html(body),
+            "the response is an HTML page",
+            f"it does not start like HTML: {body[:120]!r}",
+            blame="upstream",
+        )
+
+        report.note()
+        report.note("the page it returned:")
+        for check in case.replay.shape:
+            outcome = check.run(body)
+            report.check(
+                PASS if outcome.ok else (WARN if outcome.advisory else FAIL),
+                outcome.label,
+                outcome.detail,
+            )
+            if not outcome.advisory:
+                context.expect(
+                    outcome.ok,
+                    f"the page has {outcome.label}",
+                    outcome.detail,
+                    blame="upstream",
+                    counted=False,
+                )
+        for check in case.replay.anti_shape:
+            outcome = check.run(body)
+            report.check(PASS if outcome.ok else FAIL, outcome.label, outcome.detail)
+            context.expect(
+                outcome.ok,
+                f"the page is not {outcome.label}",
+                outcome.detail,
+                blame="upstream",
+                counted=False,
+            )
+    finally:
+        # The jar, the bodies and the script all hold live secrets.
+        if saved:
+            shutil.rmtree(saved, ignore_errors=True)
+        shutil.rmtree(workspace, ignore_errors=True)
+        leftovers = sorted(Path(tempfile.gettempdir()).glob("request-tree-*"))
+        report.check(
+            PASS if not leftovers else WARN,
+            "the replay left nothing behind",
+            f"{len(leftovers)} workspace(s) still in {tempfile.gettempdir()}"
+            if leftovers
+            else "workspace and script deleted",
+        )
