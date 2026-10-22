@@ -8,6 +8,7 @@
 .git
 .gitignore
 README.md
+tmp/
 
 # Real captures are large and hold live credentials. The test runner reads them
 # through a read-only bind mount instead, so no image ever contains one.
