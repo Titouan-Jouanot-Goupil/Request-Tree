@@ -13,9 +13,14 @@ have asked the server to load an identifier it had never been given.
 
 The `client-value` edge is what fixes that, and this is the regression test for
 it: a chain of exactly two requests, the second depending on the first through a
-value the page minted. The generated script has to hoist it into one variable
-that both steps read, because a store and a load that disagree about it fail in
-a way that is very hard to read.
+value the page minted. The generated script hoists it into one variable that
+both steps read -- a store and a load that disagree about it fail in a way that
+is very hard to read -- and refuses to supply a value for it at all. An
+identifier like this one is a bearer capability: whoever holds it can read the
+record it names, and often overwrite it, with no password in sight. So the
+script demands it in the environment, and this case generates a fresh one per
+run, which keeps it unattended and leaves nothing behind that would still open a
+record tomorrow.
 
 Note what this case does *not* claim. The sign-in is in the capture (see
 20_river_login.py) but is not an ancestor of this chain, and that is correct:
@@ -49,6 +54,12 @@ CASE = CaptureCase(
     ),
     replay=ReplayExpectation(
         status=200,
+        # The generated script will not carry the captured identifier -- it is a
+        # bearer value, and a file that looks like a harmless script is a bad
+        # place for one -- so it demands one in the environment. Any value works,
+        # because the store step is what establishes it, and a fresh one per run
+        # leaves nothing behind that would still open the record tomorrow.
+        inputs=(("RT_SESSION_ID", "random-hex"),),
         shape=(
             is_json(),
             # The payload is ciphertext by design -- the server never sees the
@@ -62,13 +73,15 @@ CASE = CaptureCase(
         anti_shape=(
             absent('"error"', why="the API reports failure in the body, not the status",
                    label="not an error payload"),
-            # What a session id the server does not know produces.
+            # What a load against an identifier the store never established
+            # would produce.
             absent('"ciphertext":""', why="the record was empty, so the load found nothing",
                    label="not an empty record"),
         ),
     ),
     notes=(
-        "Needs no credentials: the chain establishes its own session id. "
-        "Override RT_SESSION_ID to replay against a fresh record."
+        "Needs no credentials. RT_SESSION_ID is generated fresh for each run, so "
+        "this case is unattended and stores its own record rather than reaching "
+        "for the one in the capture."
     ),
 )

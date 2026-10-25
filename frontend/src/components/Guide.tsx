@@ -271,6 +271,14 @@ function Reading() {
               its data under an id it invented and stores it looks like a handful of unrelated
               requests, because every link between them went through the browser's memory
               instead of over the wire.
+              <br />
+              <br />
+              The exported script will <em>not</em> carry such a value. An identifier like
+              this is usually a bearer capability — whoever holds it can read, and often
+              overwrite, the record it names, with no password involved — so the script asks
+              for it in the environment and refuses to start without one, rather than turning
+              itself into a credential. Any value works: the chain establishes it as it runs,
+              so a fresh one starts a fresh record.
             </td>
           </tr>
           <tr>

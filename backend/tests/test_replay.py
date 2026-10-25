@@ -646,3 +646,247 @@ def test_credentials_are_lifted_out_of_a_json_body(load):
     assert "${RT_USERNAME}" in script and "${RT_PASSWORD}" in script
     # And the guard still refuses to start without them.
     assert 'RT_USERNAME:?' in script and 'RT_PASSWORD:?' in script
+
+
+def _minted_capture() -> bytes:
+    """A store/load pair linked by an identifier the page generated itself."""
+    minted = "0e7afd2a188cf11162498fb43449228ec76d4996d2540829a"
+
+    def entry(url, post, body):
+        return {
+            "startedDateTime": "2026-10-20T10:00:00.000+02:00", "time": 5,
+            "request": {
+                "method": "POST", "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Content-Type", "value": "application/json"}],
+                "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+                "postData": {"mimeType": "application/json", "text": post},
+            },
+            "response": {
+                "status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": [], "cookies": [],
+                "content": {"size": len(body), "mimeType": "application/json", "text": body},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    return minted, json.dumps({"log": {"version": "1.2", "creator": {"name": "s"},
+        "pages": [], "entries": [
+            entry("https://app.test/api/store",
+                  '{"session_id":"%s","ciphertext":"abcdefghijklmnop"}' % minted,
+                  '{"status":"ok"}'),
+            entry("https://app.test/api/load",
+                  '{"session_id":"%s"}' % minted,
+                  '{"ciphertext":"abcdefghijklmnop"}'),
+        ]}}).encode()
+
+
+def test_a_minted_identifier_is_never_written_into_the_script():
+    """It is a bearer value, so the script must not become a credential.
+
+    An identifier the page generated is usually all that stands between someone
+    and the record it names -- no password involved. Carrying the captured one
+    as a default would make a file that looks like a harmless script into a key
+    to that record, for anyone it is ever shared with.
+    """
+    minted, raw = _minted_capture()
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(1)
+    script = replay.as_curl_script(graph, sorted(graph.required_set(spine)), 1, chain=spine)
+
+    assert minted not in script, "the captured identifier is in the script"
+    # Required, with no default to fall back on.
+    assert "${RT_SESSION_ID:?" in script
+    assert "${RT_SESSION_ID:-" not in script
+    # And both steps read the one variable, so they cannot disagree.
+    assert script.count("${RT_SESSION_ID}") == 2
+    # The note has to say why, or the next reader just adds the default back.
+    assert "bearer value" in script
+
+
+@needs_bash
+def test_a_missing_minted_identifier_stops_the_run_before_the_first_request(tmp_path):
+    """And an empty one counts as missing.
+
+    Failing late here is worse than failing late on a password: a store step
+    would have written a record under an identifier nothing else in the run
+    agrees about.
+    """
+    minted, raw = _minted_capture()
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(1)
+    path = tmp_path / "chain.sh"
+    path.write_text(
+        replay.as_curl_script(graph, sorted(graph.required_set(spine)), 1, chain=spine)
+    )
+
+    environment = {**os.environ, "TMPDIR": str(tmp_path)}
+    environment.pop("RT_SESSION_ID", None)
+    for label, extra in (("unset", {}), ("empty", {"RT_SESSION_ID": ""})):
+        done = subprocess.run(
+            [BASH, str(path)], capture_output=True, text=True,
+            env={**environment, **extra}, timeout=30,
+        )
+        assert done.returncode == 1, f"{label}: exited {done.returncode}"
+        assert "RT_SESSION_ID" in done.stderr
+        # Nothing was sent, and nothing was left behind.
+        assert "step 01" not in done.stdout, f"{label}: a request was made anyway"
+        assert not list(tmp_path.glob("request-tree-*")), f"{label}: workspace left"
+
+
+def test_a_minted_url_stays_inline_while_an_opaque_identifier_is_demanded():
+    """Not everything a page mints is a capability.
+
+    A CAS `service=` or a return path names a public endpoint, travels in
+    redirects, and grants nothing to whoever reads it -- so making the operator
+    retype one would be friction with no benefit. An opaque identifier is the
+    other case: it only became a candidate by being long and high-entropy, and
+    one of those usually opens a record on its own.
+
+    So the test is on shape, and the default is the careful one: a URL or path
+    stays inline, anything else has to be supplied.
+    """
+    service = "https://sp.example.org/Shibboleth.sso/Login?target=%2Fsecure"
+    opaque = "0e7afd2a188cf11162498fb43449228ec76d4996d2540829a"
+
+    def entry(url, post):
+        return {
+            "startedDateTime": "2026-10-20T10:00:00.000+02:00", "time": 5,
+            "request": {
+                "method": "POST", "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Content-Type", "value": "application/json"}],
+                "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+                "postData": {"mimeType": "application/json", "text": post},
+            },
+            "response": {
+                "status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": [], "cookies": [],
+                "content": {"size": 2, "mimeType": "application/json", "text": "{}"},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    body = '{"service":"%s","session_id":"%s"}' % (service, opaque)
+    raw = json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [],
+        "entries": [entry("https://app.test/a", body), entry("https://app.test/b", body)]}}).encode()
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(1)
+    script = replay.as_curl_script(graph, sorted(graph.required_set(spine)), 1, chain=spine)
+
+    # Both are real dependencies, and both are reported as such.
+    kinds = [e.kind for edges in graph.edges_of(1).values() for e in edges]
+    assert kinds.count("client-value") == 2, kinds
+
+    # The URL is carried; the identifier is demanded.
+    assert service in script
+    assert opaque not in script
+    assert "${RT_SESSION_ID:?" in script
+    assert "RT_SERVICE" not in script
+    assert re.search(r"\$\{RT_[A-Z0-9_]+:-", script) is None, "nothing may be defaulted"
+
+
+def _first_use_before_assignment(script: str) -> list[str]:
+    """Variables the script reads before it sets them.
+
+    The script runs under `set -u`, so one of these aborts it at that line --
+    before any request is made and before anything is printed. A reader sees a
+    silent 48-second run and a report saying none of the steps happened, which
+    says nothing at all about the cause. Hence a structural check rather than a
+    behavioural one: it holds for every capture, not just the ones with a live
+    server to try.
+    """
+    #: Set by the script's own preamble, or read from the environment.
+    preset = {"WORK", "JAR", "CLEANED", "DIVERGED", "TMPDIR", "KEEP_RESPONSES", "PATH"}
+    assigned: dict[str, int] = {}
+    problems = []
+    for number, line in enumerate(script.splitlines()):
+        for name in re.findall(r"^([A-Z][A-Z0-9_]*)=", line):
+            assigned.setdefault(name, number)
+        for name in re.findall(r"\$\{([A-Z][A-Z0-9_]*)[}:]", line):
+            if name in preset or name.startswith("RT_"):
+                continue
+            # A variable may legitimately appear on the line that assigns it
+            # (`X="$(grab ...)"`, `echo "X=${X}"` right after).
+            if name not in assigned or assigned[name] > number:
+                problems.append(f"{name} read at line {number + 1}")
+    return problems
+
+
+def test_no_variable_is_read_before_the_step_that_sets_it(load):
+    """A sweep over every synthetic topology.
+
+    Worth being honest about its reach: none of these fixtures happens to
+    contain the shape that caused the bug -- a value carried through a flow and
+    re-extracted partway along -- so this sweep passes with the bug present. It
+    is here to catch future regressions across shapes, and the two tests that
+    actually have teeth are `test_a_value_produced_late_stays_literal_in_the_
+    steps_before_it` below, built to contain it, and the real-capture test,
+    where it occurs naturally.
+    """
+    for name in ("saml.har", "oauth.har", "form.har", "plain.har", "chrome.har"):
+        entries, graph, _ = load(name)
+        for target in range(len(entries)):
+            spine, _ = graph.spine(target)
+            script = replay.as_curl_script(
+                graph, sorted(graph.required_set(spine)), target, chain=spine
+            )
+            assert _first_use_before_assignment(script) == [], (
+                f"{name} target #{target}: {_first_use_before_assignment(script)}"
+            )
+
+
+def test_a_value_produced_late_stays_literal_in_the_steps_before_it():
+    """Which is the right answer there: nothing could have produced it yet.
+
+    Step 1 sends the value, and step 2's response is where the chain can first
+    re-extract it. Step 1 therefore keeps the captured literal, and only step 3
+    onwards reads the variable.
+    """
+    shared = "/portal/return/path-9f3a1b7c4d2e8f06"
+    token = "ST-ticket-9f3a1b7c4d2e8f06a1b7"
+
+    def entry(url, status, *, body="", resp=None):
+        return {
+            "startedDateTime": "2026-10-20T10:00:00.000+02:00", "time": 5,
+            "request": {
+                "method": "GET", "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [], "cookies": [],
+                "queryString": [], "headersSize": -1, "bodySize": -1,
+            },
+            "response": {
+                "status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": list(resp or []), "cookies": [],
+                "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    raw = json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [],
+        "entries": [
+            # step 1 already carries the value, long before anything produces it
+            entry(f"https://sp.test/start?refUrl={shared}", 302,
+                  resp=[{"name": "Location", "value": "https://idp.test/authn"}]),
+            # step 2's response is the first place it can be re-extracted from
+            entry("https://idp.test/authn", 302,
+                  resp=[{"name": "Location",
+                         "value": f"https://sp.test/cb?refUrl={shared}&ticket={token}"}]),
+            entry(f"https://sp.test/cb?refUrl={shared}&ticket={token}", 200,
+                  body="<html>done</html>"),
+        ]}}).encode()
+
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(2)
+    script = replay.as_curl_script(
+        graph, sorted(graph.required_set(spine)), 2, chain=spine
+    )
+
+    assert _first_use_before_assignment(script) == []
+    step_one = script.split("# --- step 2/")[0]
+    assert shared in step_one, "step 1 must keep the captured literal"
+    assert "REFURL" not in step_one, "step 1 cannot read a variable set later"

@@ -626,3 +626,83 @@ def test_replay_skips_rather_than_fails_without_credentials(context, site, monke
         stages.replay(context, case)
     assert "RT_PASSWORD" in str(skipped.value)
     assert context.failures == []
+
+
+def test_a_script_carrying_a_value_it_should_be_given_is_a_failure(context, site):
+    """The property, asserted rather than assumed.
+
+    `${RT_X:-captured}` runs without being given anything, which means the file
+    carries the value -- a password, or an identifier that opens a record on its
+    own. The check exists so that reintroducing a default is caught here rather
+    than noticed by whoever the script gets shared with.
+    """
+    case = write_capture(context, site)
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    assert context.failures == [], context.failures
+    script = context.state["script"]
+    assert "${RT_PASSWORD:?" in script, "the generator stopped requiring it"
+    assert stages._OPTIONAL_VAR.findall(script) == [], "a real script has no defaults"
+
+    # And the check fires on the shape it is there to catch.
+    assert stages._OPTIONAL_VAR.findall('--data "${RT_PASSWORD:-hunter2ZZ}"') == [
+        "RT_PASSWORD"
+    ]
+    assert stages._OPTIONAL_VAR.findall('--data "${RT_PASSWORD:?set it}"') == []
+
+
+def test_a_case_can_generate_its_own_non_credential_input():
+    """So a case whose only requirement is a unique id stays unattended.
+
+    The alternative -- a captured identifier reused every run -- is exactly what
+    the generated script refuses to carry, and for the same reason: it would
+    still open that record tomorrow.
+    """
+    first = stages._generate("random-hex")
+    second = stages._generate("random-hex")
+    assert len(first) == 64 and int(first, 16) >= 0
+    assert first != second, "a reused identifier is the thing being avoided"
+    assert len(stages._generate("random-uuid").split("-")) == 5
+    with pytest.raises(ValueError, match="random-hex"):
+        stages._generate("whatever-i-felt-like")
+
+
+@pytest.mark.skipif(not (BASH and CURL), reason="needs bash and curl to run a replay")
+def test_a_generated_input_is_used_and_redacted(context, site, monkeypatch):
+    """The value reaches the script, and never the transcript."""
+    import dataclasses as dc
+
+    case = write_capture(context, site, retired_field=True)
+    monkeypatch.setenv("RT_USERNAME", SUPPLIED_USER)
+    monkeypatch.setenv("RT_PASSWORD", SUPPLIED_PASSWORD)
+    monkeypatch.delenv("RT_CSRF", raising=False)
+
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    # This capture has no minted value of its own, so declare one that is not
+    # required and confirm the harness does not invent work for itself.
+    with_inputs = dc.replace(
+        case, replay=dc.replace(case.replay, inputs=(("RT_NOT_NEEDED", "random-hex"),))
+    )
+    stages.replay(context, with_inputs)
+    assert context.failures == []
+    assert "RT_NOT_NEEDED" not in context.report.full_text()
+
+
+def test_a_replay_that_made_no_request_is_not_blamed_on_the_live_site():
+    """The two ways a script can produce nothing, told apart.
+
+    This is not bookkeeping. A real run reported "0 of 34 steps reported a
+    status" and blamed the university's servers, when in fact the script had
+    aborted on its own first line. Blaming upstream for that sends the reader to
+    look at a site that is working perfectly.
+    """
+    missing_input = (
+        "/tmp/x/chain.sh: line 106: RT_EMAIL: missing -- rerun as RT_EMAIL=... $0\n"
+    )
+    own_fault = "/tmp/x/chain.sh: line 173: REFURL: unbound variable\n"
+
+    assert stages._MISSING_INPUT.findall(missing_input) == ["RT_EMAIL"]
+    assert stages._MISSING_INPUT.findall(own_fault) == []
+    # And neither is mistaken for a step having run.
+    assert stages._STEP.findall(missing_input + own_fault) == []

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app import har
+from app import har, replay
 from app.graph import DependencyGraph, build_view
 from conftest import capture_of_host
 
@@ -163,3 +163,38 @@ def test_a_ticket_consumer_is_traced_back_to_the_credential_post(real):
     assert label == "credentials submitted"
     assert entries[spine[0]].method == "POST"
     assert "cas" in entries[spine[0]].host
+
+
+def test_the_generated_script_never_reads_a_variable_before_setting_it(real):
+    """The capture where this actually went wrong.
+
+    A return URL travels the whole SSO flow: it is in the requests of steps 1, 5
+    and 10, and the chain re-extracts it from step 7's response. Substituting it
+    wherever it appeared put `${REFURL}` into step 1, six steps before the line
+    that assigns it -- and the script runs under `set -u`, so it aborted there,
+    before making a single request or printing a single line. The report said
+    "0 of 34 steps reported a status", which is true and almost useless.
+
+    Every target, because which value is extracted where depends on the target.
+    """
+    from tests.test_replay import _first_use_before_assignment
+
+    entries, graph, _ = real
+    target = next(i for i, e in enumerate(entries) if e.path == "/Eplug/Agenda/Agenda.asp")
+    spine, _ = graph.spine(target)
+    script = replay.as_curl_script(
+        graph, sorted(graph.required_set(spine)), target, chain=spine
+    )
+    assert _first_use_before_assignment(script) == []
+
+    # Cheap enough to sweep the whole capture for the same shape elsewhere.
+    broken = []
+    for other in range(0, len(entries), 7):
+        spine, _ = graph.spine(other)
+        text = replay.as_curl_script(
+            graph, sorted(graph.required_set(spine)), other, chain=spine
+        )
+        found = _first_use_before_assignment(text)
+        if found:
+            broken.append((other, found[:2]))
+    assert broken == [], broken

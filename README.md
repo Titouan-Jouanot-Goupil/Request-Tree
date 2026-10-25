@@ -146,6 +146,11 @@ Three shipped cases cover deliberately different shapes:
 | `river-login` | a single-page app whose login is a JSON POST and whose answer is JSON |
 | `river-session` | two requests linked only by an identifier the browser generated |
 
+An exported script never carries a value it should be given. Credentials and
+client-minted identifiers alike are read from the environment with no default,
+so a script that is shared is not a credential — and the suite asserts that,
+rather than assuming it.
+
 The counts a case asserts are floors, not fingerprints. A re-capture of the same
 workflow took the agenda case from 356 to 482 requests and 28 to 34 ancestors
 purely because the operator clicked around more; every structural fact held.

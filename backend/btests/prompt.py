@@ -64,10 +64,13 @@ def collect(variables: list[str], *, allow_prompt: bool = True, out=None) -> dic
         )
 
     print(
-        "\n  This chain signs in, so it needs the credentials for\n"
-        "  the captured site. They are used for this run only: held in memory,\n"
-        "  passed to the replay script's environment, never written anywhere,\n"
-        "  and gone when this container exits.\n",
+        "\n  This chain needs values the generated script deliberately does not\n"
+        "  carry: the credentials it signs in with, and any identifier the page\n"
+        "  minted itself -- which is usually a bearer value, so writing it into a\n"
+        "  shareable file would make that file a credential.\n"
+        "\n  They are used for this run only: held in memory, passed to the\n"
+        "  script's environment, never written anywhere, and gone when this\n"
+        "  container exits.\n",
         file=out,
         flush=True,
     )

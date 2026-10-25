@@ -18,9 +18,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from app import har
@@ -43,11 +45,25 @@ _UNPARSEABLE = re.compile(r"^warning: (\S+) is named in", re.M)
 _CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
 #: `${RT_X:?...}` -- the script will not start without it.
 _REQUIRED_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):\?")
-#: `${RT_X:-default}` -- a value the page minted, with the captured one as default.
+#: The guard the script prints when an input it needs is unset or empty.
+_MISSING_INPUT = re.compile(r"^\S*: line \d+: (RT_[A-Z0-9_]+): missing", re.M)
+#: `${RT_X:-default}` -- the script carrying a value it should be given. There
+#: should never be one of these; the check below is what keeps it that way.
 _OPTIONAL_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):-")
 
 
 # ---------------------------------------------------------------- helpers
+
+
+def _generate(spec: str) -> str:
+    """A fresh value for a case-declared input."""
+    if spec == "random-hex":
+        return secrets.token_hex(32)
+    if spec == "random-uuid":
+        return str(uuid.uuid4())
+    raise ValueError(
+        f"unknown input spec {spec!r}; expected 'random-hex' or 'random-uuid'"
+    )
 
 
 def register_capture_secrets(context, path: Path) -> int:
@@ -234,20 +250,16 @@ def generate(context, case: CaptureCase) -> None:
     context.state["script"] = script
     steps = script.count("\ncurl \\")
     grabs = len(re.findall(r'^\w+="\$\(grab ', script, re.M))
-    # `:?` means the script refuses to start without it -- a credential. `:-`
-    # means it carries a default -- a value the page minted, overridable but not
-    # required. Grepping for RT_* indiscriminately would prompt for both, asking
-    # the operator for a CAS service URL as though it were a password.
+    # `:?` means the script refuses to start without it. Nothing should ever be
+    # `:-`, which would mean the script carries the value itself.
     variables = sorted(set(_REQUIRED_VAR.findall(script)))
-    optional = sorted(set(_OPTIONAL_VAR.findall(script)))
+    defaulted = sorted(set(_OPTIONAL_VAR.findall(script)))
     context.state["credential_vars"] = variables
 
     report.check(PASS, f"GET /path.sh?target={target} -> 200", f"{len(script)} bytes")
     report.field("curl steps", steps, context.state["view"]["stats"]["required"])
     report.field("dynamic extractions", grabs)
-    report.field("credentials to supply", " ".join(variables) or "none")
-    if optional:
-        report.field("minted, overridable", " ".join(optional))
+    report.field("values to supply", " ".join(variables) or "none")
 
     context.expect(
         steps == context.state["view"]["stats"]["required"],
@@ -279,6 +291,17 @@ def generate(context, case: CaptureCase) -> None:
             "nothing in this chain was produced by a response, so nothing is re-extracted",
             "values the page minted itself are set once instead",
         )
+
+    # Every value the script needs from outside must fail closed. A default
+    # turns the file into a credential: a password obviously, but equally an
+    # identifier the page minted, since those are usually bearer values that
+    # open a record on their own.
+    context.expect(
+        not defaulted,
+        "no value the script needs is carried inside it",
+        f"{', '.join(defaulted)} has a default, so the script ships the captured "
+        f"value and runs without being given one",
+    )
 
     # The script is a file the user may share. Nothing secret may be in it --
     # not the password from the capture, and not the one typed this run.
@@ -321,15 +344,33 @@ def replay(context, case: CaptureCase) -> None:
             f"{'bash ' if not bash else ''}{'curl' if not curl else ''}".strip()
         )
 
+    # Inputs the case can satisfy itself -- a freshly generated identifier --
+    # need no operator. Everything else is asked for.
+    generated = {
+        variable: _generate(spec)
+        for variable, spec in case.replay.inputs
+        if variable in variables
+    }
+    for variable in generated:
+        report.check(
+            PASS,
+            f"{variable} generated fresh for this run",
+            "the script refuses to carry one, and a reused identifier would stay "
+            "valid after the run",
+        )
     try:
-        credentials = prompt.collect(variables, allow_prompt=context.allow_prompt)
+        credentials = prompt.collect(
+            [v for v in variables if v not in generated],
+            allow_prompt=context.allow_prompt,
+        )
     except prompt.NoCredentials as error:
         raise context.Skip(str(error)) from None
+    credentials.update(generated)
     for value in credentials.values():
-        context.redact.literal(value, "supplied-pw")
+        context.redact.literal(value, "supplied")
     report.check(
         PASS,
-        "credentials collected for this run only",
+        "values collected for this run only",
         f"{len(credentials)} value(s), held in memory and passed by environment",
     )
 
@@ -374,6 +415,25 @@ def replay(context, case: CaptureCase) -> None:
         statuses = dict(_STEP.findall(run.stdout + run.stderr))
         expected_steps = context.state["view"]["stats"]["required"]
         report.field("steps reported", f"{len(statuses)}", expected_steps)
+
+        # A run that made no request at all says nothing about the live site, so
+        # it must not be blamed on it. Either an input was missing -- the script
+        # says so and that is this machine's business -- or the script aborted
+        # for a reason of its own, which is ours. The symptom is identical from
+        # the outside: a silent run and a report that no step happened.
+        if not statuses:
+            missing = _MISSING_INPUT.findall(run.stderr)
+            if missing:
+                raise context.Skip(
+                    "the script refused to start without " + ", ".join(sorted(set(missing)))
+                )
+            raise context.Fail(
+                "the script made no request at all. It did not stop for a missing "
+                "input, so it aborted on its own -- the first line of its stderr "
+                "is where to look",
+                blame="code",
+            )
+
         context.expect(
             len(statuses) == expected_steps,
             "every step of the chain ran",

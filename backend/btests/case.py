@@ -87,6 +87,17 @@ class ReplayExpectation:
     #: capture passed through pages this chain does not visit. Divergent HTTP
     #: statuses are never normal. Set False to make the notes fatal too.
     tolerate_absent_fields: bool = True
+    #: Values to supply for required inputs that are not credentials, as
+    #: (variable, spec) pairs. Two specs are understood: "random-hex" and
+    #: "random-uuid", each asking for a freshly generated value.
+    #:
+    #: A client-minted identifier is often a bearer value -- whoever holds it
+    #: can read the record it names -- so the generated script refuses to carry
+    #: one and demands it in the environment. For a case whose only requirement
+    #: is that the identifier be unique, generating one keeps the case
+    #: unattended and, unlike reusing a captured id, leaves nothing behind that
+    #: would still work tomorrow.
+    inputs: tuple[tuple[str, str], ...] = ()
     #: field name -> why this particular one is expected to be missing, and why
     #: the captured value does instead.
     #:

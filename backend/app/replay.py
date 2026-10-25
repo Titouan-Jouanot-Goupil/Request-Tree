@@ -34,6 +34,13 @@ _MIN_SUBSTITUTION = 8
 
 _SHELL_UNSAFE = re.compile(r'(["\\`$])')
 
+#: A minted value that is plainly a URL or a path is not a capability: it names
+#: a public endpoint, it travels in redirects, and knowing it grants nothing.
+#: Anything else that a page minted is opaque by definition -- it only became a
+#: candidate by being long and high-entropy -- and an opaque identifier is
+#: usually a bearer value, so the default has to be the careful one.
+_PUBLIC_SHAPE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|/)", re.I)
+
 
 def _is_credential(name: str) -> bool:
     return bool(CREDENTIAL_PARAM.search(name or "") or IDENTITY_PARAM.search(name or ""))
@@ -79,8 +86,15 @@ class _Bindings:
 
     def __init__(self, graph: DependencyGraph, spine: list[int]):
         self.position = {node: index for index, node in enumerate(spine)}
-        # literal text -> variable name, for substitution into later steps
-        self.substitutions: dict[str, str] = {}
+        # literal text -> (variable name, the step index after which that
+        # variable exists). The second half is not optional bookkeeping: a value
+        # the chain extracts from step 7 very often also appears in the requests
+        # of steps 1 and 5 -- a return URL passed along the whole flow, say --
+        # and substituting it there references a variable that has not been
+        # assigned yet. Under `set -u` that kills the script at the first such
+        # step, before a single request is made and before anything is printed,
+        # which is the least informative way this could possibly fail.
+        self.substitutions: dict[str, tuple[str, int]] = {}
         # step index -> [(variable, name, source, fallback)] to extract after it
         self.extractions: dict[int, list[tuple[str, str, str, str]]] = {}
         # step index -> [comment] for values this chain cannot produce
@@ -105,21 +119,27 @@ class _Bindings:
                         continue
 
                     if edge.kind == "client-value" and not _is_credential(name):
+                        if _PUBLIC_SHAPE.match(value):
+                            # A service URL or a return path. The edge is still
+                            # worth drawing -- it is a real dependency -- but
+                            # there is nothing to protect and no reason to make
+                            # the operator retype a URL, so it stays inline.
+                            continue
                         # Nothing produced it, so there is nothing to extract.
-                        # It is an input: one variable, set once, so every step
-                        # that sends it sends the same one. Baking the literal
-                        # into each step separately would let them drift apart
-                        # under editing, and a store/load pair that disagrees
-                        # fails in a way that is hard to read.
+                        # It is an input: one variable, demanded rather than
+                        # defaulted, because an opaque identifier the page
+                        # minted is usually all that stands between someone and
+                        # the record it names.
                         seen_values.add(value)
                         # Prefixed, because this one is read from the
                         # environment and a bare SESSION_ID would quietly pick
                         # up whatever the caller happens to have exported.
                         variable = _unique_env_name(name, taken)
                         self.minted.append((variable, name, value))
+                        # Assigned before the first request, so always in scope.
                         for literal in (raw, value):
                             if len(literal) >= _MIN_SUBSTITUTION:
-                                self.substitutions[literal] = variable
+                                self.substitutions[literal] = (variable, -1)
                         continue
 
                     if parent not in self.position:
@@ -137,21 +157,38 @@ class _Bindings:
                     )
                     # Both forms: the decoded value is what matched the response,
                     # the raw form is what literally appears in the request.
+                    available_after = self.position[parent]
                     for literal in (raw, value):
                         if len(literal) >= _MIN_SUBSTITUTION:
-                            self.substitutions[literal] = variable
+                            self.substitutions[literal] = (variable, available_after)
 
-    def interpolate(self, text: str, extra: dict[str, str] | None = None) -> str:
+    def interpolate(
+        self,
+        text: str,
+        extra: dict[str, str] | None = None,
+        position: int | None = None,
+    ) -> str:
         """A shell literal for ``text`` with known values swapped for variables.
 
         ``extra`` adds substitutions for this call only, and is not subject to
         the length floor the shared ones are: it carries the credential fields
         of one request's own body, where replacing a short value is safe because
         the scope is a single body rather than every step.
+
+        ``position`` is the index of the step being rendered. Only variables
+        already assigned by then are used; the rest stay as the captured
+        literal, which is the best available answer for a step that runs before
+        anything could have produced a fresher one. Omitting it means "no step
+        in particular", and then every substitution applies.
         """
         if not text:
             return "''"
-        table = {**self.substitutions, **(extra or {})}
+        table = {
+            literal: variable
+            for literal, (variable, available_after) in self.substitutions.items()
+            if position is None or available_after < position
+        }
+        table.update(extra or {})
         literals = sorted(table, key=len, reverse=True)
         pieces: list[tuple[str, bool]] = []  # (text, is_variable)
         rest = text
@@ -376,7 +413,12 @@ def _credentials_in(entry) -> dict[str, str]:
 
 
 def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
-    """curl flags for one request, one per list item."""
+    """curl flags for one request, one per list item.
+
+    ``step`` is the human, 1-based step number, so the position used to decide
+    which variables are in scope yet is one less.
+    """
+    position = step - 1
     flags = [
         "-sS",
         # Without this a gzipped response reaches the extractor as binary.
@@ -393,7 +435,7 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
         if (header.get("name") or "").lower() not in _KEEP:
             continue
         pair = f"{header['name']}: {header.get('value', '')}"
-        flags.append(f"-H {bindings.interpolate(pair)}")
+        flags.append(f"-H {bindings.interpolate(pair, position=position)}")
 
     if entry.postParams and "urlencoded" in (entry.postMime or ""):
         for param in entry.postParams:
@@ -408,20 +450,25 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
                 )
                 continue
             pair = f"{name}={param['value']}"
-            flags.append(f"--data-urlencode {bindings.interpolate(pair)}")
+            flags.append(
+                f"--data-urlencode {bindings.interpolate(pair, position=position)}"
+            )
     elif entry.postText:
         # A JSON login is just as much a login as a form one. Without this the
         # password is baked into a file the header says is safe to share, and the
         # RT_* variables the header asks for are never read.
         flags.append(
-            f"--data-raw {bindings.interpolate(entry.postText, _credentials_in(entry))}"
+            "--data-raw "
+            + bindings.interpolate(
+                entry.postText, _credentials_in(entry), position=position
+            )
         )
     elif entry.method in ("POST", "PUT", "PATCH"):
         # curl sends no Content-Length for a body-less POST, and servers that
         # require one answer 411. The browser sent "Content-Length: 0" here.
         flags.append("-H 'Content-Length: 0'")
 
-    flags.append(bindings.interpolate(entry.url))
+    flags.append(bindings.interpolate(entry.url, position=position))
     return flags
 
 
@@ -480,15 +527,43 @@ def as_curl_script(
             "# ---------------------------------------------------------------------",
         ]
 
+    minted = [variable for variable, _, _ in bindings.minted]
+    #: Everything the caller must supply. Nothing in this list has a default, and
+    #: the script refuses to start without it.
+    inputs = credentials + minted
+
     if credentials:
         lines += [
             "#",
             "# This chain signs in, so it needs credentials. They are deliberately not",
             "# baked into the script: the browser scrubbed them on export, so the captured",
             "# values are placeholders, and where it did not, a password has no business",
-            "# sitting in a file you might share. Supply them in the environment:",
+            "# sitting in a file you might share.",
+        ]
+    if minted:
+        lines += [
             "#",
-            f"#     {' '.join(f'{name}=...' for name in credentials)} ./this-script.sh",
+            f"# It also needs {len(minted)} value(s) the page minted itself rather than",
+            "# receiving from any response -- a client-side identifier, an idempotency",
+            "# key, a correlation id. These are not written into the script either, and",
+            "# for a sharper reason than convenience: such an identifier is usually a",
+            "# bearer value. Whoever holds it can read, and often overwrite, the record",
+            "# it names, with no password involved. Writing the captured one here would",
+            "# turn this file into a credential, and a file that looks like a harmless",
+            "# script is a bad place for one.",
+            "#",
+            "# Supply any value you like -- the chain establishes it as it runs, so a",
+            "# fresh one starts a fresh record:",
+            "#",
+            f"#     {minted[0]}=\"$(openssl rand -hex 32)\"",
+            "#",
+            "# To reach the record the capture used instead, take that value from the",
+            "# capture itself: select the request in request-tree and read it off.",
+        ]
+    if inputs:
+        lines += [
+            "#",
+            f"#     {' '.join(f'{name}=...' for name in inputs)} ./this-script.sh",
         ]
 
     if dynamic:
@@ -498,15 +573,8 @@ def as_curl_script(
             "# in shell variables, so tickets and tokens are the ones the server just",
             "# issued rather than the stale ones from the capture.",
         ]
-    elif not bindings.minted:
+    elif not minted:
         lines.append("# No value in this chain could be traced to an earlier step's response.")
-    if bindings.minted:
-        lines += [
-            "#",
-            f"# {len(bindings.minted)} value(s) were minted by the page rather than by any",
-            "# response -- a client-side identifier or correlation id. Each is set once",
-            "# below and shared by every step that sends it; see the note there.",
-        ]
 
     lines += [
         "",
@@ -521,32 +589,14 @@ def as_curl_script(
             'echo "WARNING: this chain contains no login; see the note at the top of this script." >&2',
             'echo >&2',
         ]
-    if credentials:
-        # Fail before the first request rather than halfway through a login flow.
+    if inputs:
+        # Fail before the first request rather than halfway through a login flow,
+        # or -- worse for a minted value -- after a store step has written a
+        # record under an identifier nothing else in the run agrees about.
         lines.append("")
-        for variable in credentials:
-            lines.append(
-                f': "${{{variable}:?missing -- rerun as '
-                f'{" ".join(f"{name}=..." for name in credentials)} $0}}"'
-            )
-
-    if bindings.minted:
-        lines += [
-            "",
-            "# Minted by the page itself, not by any response: a client-side",
-            "# identifier, an idempotency key, a correlation id. Nothing can be",
-            "# re-extracted, so each is set once here and every step that sends it",
-            "# reads the same variable -- a store and a load that disagree about one",
-            "# of these fails in a way that is very hard to read.",
-            "#",
-            "# The captured value is the default because it is the one the server",
-            "# already knows. Override it to run against a fresh one, where the",
-            "# chain is what establishes it:",
-            "#",
-            f"#     {bindings.minted[0][0]}=... ./this-script.sh",
-        ]
-        for variable, name, value in bindings.minted:
-            lines.append(f'{variable}="${{{variable}:-{value}}}"   # {name}')
+        how = " ".join(f"{name}=..." for name in inputs)
+        for variable in inputs:
+            lines.append(f': "${{{variable}:?missing -- rerun as {how} $0}}"')
 
     lines += [_GRAB]
 
