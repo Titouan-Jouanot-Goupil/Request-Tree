@@ -1,4 +1,5 @@
 """Normalization of the HAR dialects we have to ingest."""
+import json
 from pathlib import Path
 
 import pytest
@@ -97,3 +98,76 @@ def test_entries_missing_optional_sections_do_not_raise():
     entries, meta = har.parse(minimal)
     assert entries[0].status == 0 and entries[0].host == "x.test"
     assert meta["pages"] == []
+
+
+def test_query_parameters_are_read_from_the_url_when_the_export_omits_them():
+    """HAR 1.2 requires queryString; not every tool that writes a HAR obliges.
+
+    Without a fallback, a capture from such a tool carries no query values at
+    all, so every ticket, code and token passed in a URL stops being traceable
+    -- and the result looks like a capture whose requests simply do not depend
+    on each other, which is indistinguishable from a broken engine.
+    """
+    raw = json.dumps(
+        {
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "a-tool-that-omits-queryString"},
+                "entries": [
+                    {
+                        "startedDateTime": "2026-10-20T10:00:00.000+02:00",
+                        "time": 1,
+                        "request": {
+                            "method": "GET",
+                            "url": "https://app.test/cb?code=abc123&state=xyz789&empty=",
+                            "httpVersion": "HTTP/1.1",
+                            "headers": [],
+                            "cookies": [],
+                        },
+                        "response": {
+                            "status": 200,
+                            "content": {"size": 0, "mimeType": "text/html", "text": ""},
+                        },
+                    }
+                ],
+            }
+        }
+    ).encode()
+    entries, _ = har.parse(raw)
+    assert [(q["name"], q["value"]) for q in entries[0].query] == [
+        ("code", "abc123"),
+        ("state", "xyz789"),
+        ("empty", ""),
+    ]
+
+
+def test_an_export_that_lists_query_parameters_is_trusted_over_the_url():
+    """The exporter saw the request; the URL may have been rewritten since."""
+    raw = json.dumps(
+        {
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "Firefox"},
+                "entries": [
+                    {
+                        "startedDateTime": "2026-10-20T10:00:00.000+02:00",
+                        "time": 1,
+                        "request": {
+                            "method": "GET",
+                            "url": "https://app.test/cb?code=from-url",
+                            "httpVersion": "HTTP/1.1",
+                            "headers": [],
+                            "cookies": [],
+                            "queryString": [{"name": "code", "value": "from-export"}],
+                        },
+                        "response": {
+                            "status": 200,
+                            "content": {"size": 0, "mimeType": "text/html", "text": ""},
+                        },
+                    }
+                ],
+            }
+        }
+    ).encode()
+    entries, _ = har.parse(raw)
+    assert [(q["name"], q["value"]) for q in entries[0].query] == [("code", "from-export")]

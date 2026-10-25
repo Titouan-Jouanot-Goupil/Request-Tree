@@ -29,7 +29,6 @@ from app.graph import CREDENTIAL_PARAM, IDENTITY_PARAM
 from . import prompt
 from .case import CaptureCase
 from .report import FAIL, PASS, SKIP, WARN
-from .shape import looks_like_html
 
 #: `responses: /tmp/request-tree-xxxx (deleted when this script exits)`
 _WORKSPACE = re.compile(r"^responses: (\S+)", re.M)
@@ -42,6 +41,10 @@ _ABSENT = re.compile(r"^note: (\S+) is not in the response", re.M)
 #: extractor rather than a change upstream, so this one is ours to fix.
 _UNPARSEABLE = re.compile(r"^warning: (\S+) is named in", re.M)
 _CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
+#: `${RT_X:?...}` -- the script will not start without it.
+_REQUIRED_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):\?")
+#: `${RT_X:-default}` -- a value the page minted, with the captured one as default.
+_OPTIONAL_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):-")
 
 
 # ---------------------------------------------------------------- helpers
@@ -119,7 +122,11 @@ def analyse(context, case: CaptureCase) -> None:
     context.state["session"] = meta["id"]
     report.check(PASS, f"POST /api/sessions -> {answer.status}", f"{answer.seconds:.2f}s")
     report.field("sourceSha", meta.get("sourceSha"))
-    report.field("entryCount", meta.get("entryCount"), case.capture_expect.entry_count)
+    report.field(
+        "entryCount",
+        meta.get("entryCount"),
+        f">= {case.capture_expect.min_entries}" if case.capture_expect.min_entries else None,
+    )
     report.field("creator", f"{meta.get('creator')} {meta.get('creatorVersion')}", case.capture_expect.creator)
     signals = meta.get("signals") or {}
     report.field(
@@ -131,11 +138,11 @@ def analyse(context, case: CaptureCase) -> None:
         report.note(f"seed  #{seed.get('index')}  {seed.get('label')}")
 
     expect = case.capture_expect
-    if expect.entry_count is not None:
+    if expect.min_entries is not None:
         context.expect(
-            meta.get("entryCount") == expect.entry_count,
-            "the capture has the expected number of requests",
-            f"{meta.get('entryCount')} != {expect.entry_count} -- a different export?",
+            (meta.get("entryCount") or 0) >= expect.min_entries,
+            f"the capture holds at least {expect.min_entries} requests",
+            f"only {meta.get('entryCount')} -- too thin to contain this workflow",
         )
     if expect.creator:
         context.expect(
@@ -151,12 +158,6 @@ def analyse(context, case: CaptureCase) -> None:
     report.check(PASS, f"target resolved by path == {case.target.path}", f"#{target}")
     report.field("url", row["url"])
     report.field("status", f"{row['method']} {row['status']} {row.get('mimeType')}")
-    if case.target.expect_index is not None:
-        context.expect(
-            target == case.target.expect_index,
-            f"the target is still #{case.target.expect_index}",
-            f"resolved to #{target} instead -- the capture may have been re-exported",
-        )
 
     view = client.graph(meta["id"], target).json()
     context.state["view"] = view
@@ -166,9 +167,12 @@ def analyse(context, case: CaptureCase) -> None:
     tree = case.tree
     report.field("rootLabel", view["rootLabel"], tree.root_label)
     report.field("startsAtLogin", view["startsAtLogin"], tree.starts_at_login)
-    report.field("spineLength", stats["spineLength"], tree.spine_length)
-    report.field("required", stats["required"], tree.required)
-    report.field("ancestors", stats["ancestors"], tree.ancestors)
+    for name, floor in (
+        ("spineLength", tree.spine_length_at_least),
+        ("required", tree.required_at_least),
+        ("ancestors", tree.ancestors_at_least),
+    ):
+        report.field(name, stats[name], f">= {floor}" if floor is not None else None)
 
     if tree.root_label is not None:
         context.expect(
@@ -182,18 +186,18 @@ def analyse(context, case: CaptureCase) -> None:
             "the chain starts at the sign-in",
             f"startsAtLogin is {view['startsAtLogin']}",
         )
-    for name, wanted in (
-        ("spineLength", tree.spine_length),
-        ("required", tree.required),
-        ("ancestors", tree.ancestors),
+    for name, floor in (
+        ("spineLength", tree.spine_length_at_least),
+        ("required", tree.required_at_least),
+        ("ancestors", tree.ancestors_at_least),
     ):
-        if wanted is None:
+        if floor is None:
             continue
         context.expect(
-            stats[name] == wanted,
-            f"{name} is {wanted}",
-            f"{name} is {stats[name]}, expected {wanted} -- "
-            f"{'the chain collapsed' if stats[name] < wanted else 'the graph grew'}",
+            stats[name] >= floor,
+            f"{name} is at least {floor}",
+            f"{name} is {stats[name]} -- the chain collapsed; this workflow cannot "
+            f"be explained by fewer than {floor}",
         )
 
     report.note()
@@ -230,13 +234,20 @@ def generate(context, case: CaptureCase) -> None:
     context.state["script"] = script
     steps = script.count("\ncurl \\")
     grabs = len(re.findall(r'^\w+="\$\(grab ', script, re.M))
-    variables = sorted(set(re.findall(r"RT_[A-Z0-9_]+", script)))
+    # `:?` means the script refuses to start without it -- a credential. `:-`
+    # means it carries a default -- a value the page minted, overridable but not
+    # required. Grepping for RT_* indiscriminately would prompt for both, asking
+    # the operator for a CAS service URL as though it were a password.
+    variables = sorted(set(_REQUIRED_VAR.findall(script)))
+    optional = sorted(set(_OPTIONAL_VAR.findall(script)))
     context.state["credential_vars"] = variables
 
     report.check(PASS, f"GET /path.sh?target={target} -> 200", f"{len(script)} bytes")
     report.field("curl steps", steps, context.state["view"]["stats"]["required"])
     report.field("dynamic extractions", grabs)
-    report.field("credential variables", " ".join(variables) or "none")
+    report.field("credentials to supply", " ".join(variables) or "none")
+    if optional:
+        report.field("minted, overridable", " ".join(optional))
 
     context.expect(
         steps == context.state["view"]["stats"]["required"],
@@ -244,11 +255,30 @@ def generate(context, case: CaptureCase) -> None:
         f"{steps} curl steps for a required set of "
         f"{context.state['view']['stats']['required']}",
     )
-    context.expect(
-        grabs > 0,
-        "values are re-extracted from live responses rather than replayed stale",
-        "no `grab` call in the script: every token would be the captured one",
-    )
+    # Only where the graph found something a response produced. A workflow whose
+    # only dependency is a value the page minted itself, or one with no tokens at
+    # all, has nothing to re-extract -- demanding an extraction there fails a
+    # perfectly good capture.
+    required = set(context.state["view"]["requiredSet"])
+    traceable = [
+        edge
+        for edge in context.state["view"]["edges"]
+        if edge["kind"] == "token" and edge["from"] in required and edge["to"] in required
+    ]
+    report.field("token edges to re-extract", len(traceable))
+    if traceable:
+        context.expect(
+            grabs > 0,
+            "values are re-extracted from live responses rather than replayed stale",
+            f"the graph traced {len(traceable)} value(s) to an earlier response, but the "
+            f"script has no `grab` call: every one would be replayed stale",
+        )
+    else:
+        report.check(
+            PASS,
+            "nothing in this chain was produced by a response, so nothing is re-extracted",
+            "values the page minted itself are set once instead",
+        )
 
     # The script is a file the user may share. Nothing secret may be in it --
     # not the password from the capture, and not the one typed this run.
@@ -443,13 +473,6 @@ def replay(context, case: CaptureCase) -> None:
             blame="upstream",
         )
         report.field("final response", f"{len(body)} bytes  step{expected_steps:02d}.body")
-
-        context.expect(
-            looks_like_html(body),
-            "the response is an HTML page",
-            f"it does not start like HTML: {body[:120]!r}",
-            blame="upstream",
-        )
 
         report.note()
         report.note("the page it returned:")

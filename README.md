@@ -56,6 +56,7 @@ node-local, so a second replica would not see the same captures.
 | `SESSION_RETENTION_DAYS` | `30` | delete captures older than this; `0` keeps them forever |
 | `BODY_PREVIEW_KB` | `64` | how much of each response body is kept for the UI |
 | `TOKEN_LOOKBACK` | `500` | how many requests back to search for a value's producer |
+| `MAX_POST_TEXT` | `262144` | largest request body kept verbatim for replay |
 | `DATA_DIR` | `/data` | where captures are stored |
 
 ### Development
@@ -134,10 +135,21 @@ cd backend && python -m btests --list              # what cases exist
 python -m btests --only agenda --no-credentials     # offline stages only
 ```
 
-Adding a case means dropping a `.har` into `captures/` and copying
-`backend/btests/cases/10_agenda.py` — the capture, the target, the expected tree
-shape and the page markers are all declarations in that one file. The harness
-never needs to change.
+Adding a case means dropping a `.har` into `captures/` and copying the nearest
+existing one — the capture, the target, the expected tree shape and the page
+markers are all declarations in that one file, and the harness never changes.
+Three shipped cases cover deliberately different shapes:
+
+| case | shape |
+| --- | --- |
+| `agenda` | CAS → Shibboleth SAML2 → ASP.NET, 13 hops, an HTML page at the end |
+| `river-login` | a single-page app whose login is a JSON POST and whose answer is JSON |
+| `river-session` | two requests linked only by an identifier the browser generated |
+
+The counts a case asserts are floors, not fingerprints. A re-capture of the same
+workflow took the agenda case from 356 to 482 requests and 28 to 34 ancestors
+purely because the operator clicked around more; every structural fact held.
+Exact counts would have reported four failures and no information.
 
 Analyse without the UI:
 

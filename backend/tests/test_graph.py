@@ -5,6 +5,7 @@ the suite runs without the private HAR.
 """
 import pytest
 
+from app import har
 from app.graph import MANDATORY, SPINE_RANK, DependencyGraph, build_view
 
 
@@ -252,3 +253,125 @@ def test_startsatlogin_reports_the_truth(load):
     entries, graph, _ = load("plain.har")
     view = build_view(graph, len(entries) - 1)
     assert view["startsAtLogin"] is False
+
+
+def _json_entry(method, url, status, *, body="", post=None, resp=None):
+    return {
+        "startedDateTime": "2026-10-20T10:00:00.000+02:00", "time": 5,
+        "request": {
+            "method": method, "url": url, "httpVersion": "HTTP/1.1",
+            "headers": [{"name": "Content-Type", "value": "application/json"}] if post else [],
+            "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+            **({"postData": {"mimeType": "application/json", "text": post}} if post else {}),
+        },
+        "response": {
+            "status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+            "headers": list(resp or []), "cookies": [],
+            "content": {"size": len(body), "mimeType": "application/json", "text": body},
+            "redirectURL": "", "headersSize": -1, "bodySize": -1,
+        },
+        "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+    }
+
+
+def _capture(entries):
+    import json as _json
+
+    raw = _json.dumps(
+        {"log": {"version": "1.2", "creator": {"name": "synthetic"},
+                 "pages": [], "entries": entries}}
+    ).encode()
+    parsed, _ = har.parse(raw)
+    return parsed, DependencyGraph(parsed, _json.loads(raw)["log"]["entries"])
+
+
+#: Long and varied enough to pass the token filter.
+MINTED = "0e7afd2a188cf11162498fb43449228ec76d4996d2540829a"
+
+
+def test_a_value_the_page_minted_links_the_requests_that_share_it():
+    """The dependency that no response can explain.
+
+    An app signs in, encrypts the result in the browser under an id it generated
+    itself, stores it, and reads it back. The store and the load share that id
+    and nothing else, and no response anywhere contains it -- so searching
+    responses for a producer finds nothing, and the load looks like it depends on
+    whatever page happened to refer it. A replay built on that asks the server to
+    load a record it was never given.
+    """
+    entries, graph = _capture([
+        _json_entry("GET", "https://app.test/page", 200, body="<html></html>"),
+        _json_entry("POST", "https://app.test/api/store", 200,
+                    post='{"session_id":"%s","ciphertext":"abcdefghijklmnop"}' % MINTED,
+                    body='{"status":"ok"}'),
+        _json_entry("POST", "https://app.test/api/load", 200,
+                    post='{"session_id":"%s"}' % MINTED,
+                    body='{"ciphertext":"abcdefghijklmnop"}'),
+    ])
+    edges = graph.edges_of(2).get(1, [])
+    assert [e.kind for e in edges] == ["client-value"]
+    assert "session_id" in edges[0].why and "minted by the page" in edges[0].why
+    assert edges[0].meta["source"] == "client"
+
+    # It is mandatory, so the store is pulled into what a replay must run.
+    spine, _ = graph.spine(2)
+    assert spine == [1, 2], spine
+    assert sorted(graph.required_set(spine)) == [1, 2]
+
+
+def test_a_value_a_response_produced_is_not_called_client_minted():
+    """The new kind is a fallback, and must not shadow real provenance."""
+    token = "ST-fresh-7c4d2e8f0611a9b3c5d7"
+    entries, graph = _capture([
+        _json_entry("POST", "https://app.test/api/login", 200,
+                    post='{"u":"a"}', body='{"ticket":"%s"}' % token),
+        _json_entry("GET", f"https://app.test/api/me?ticket={token}", 200, body="{}"),
+        _json_entry("GET", f"https://app.test/api/other?ticket={token}", 200, body="{}"),
+    ])
+    # Both consumers trace to the response that issued the ticket, not to each
+    # other -- even though they do both send the same value.
+    assert [e.kind for e in graph.edges_of(1).get(0, [])] == ["token"]
+    assert [e.kind for e in graph.edges_of(2).get(0, [])] == ["token"]
+    assert "client-value" not in [
+        e.kind for edges in graph.edges_of(2).values() for e in edges
+    ]
+
+
+def test_a_shared_credential_is_never_a_client_minted_dependency():
+    """Two sign-ins using the same password say nothing about one needing the other.
+
+    This matters beyond tidiness. A client-minted value is emitted into the
+    replay script as a variable defaulting to the captured value, so treating a
+    password as one would put it straight back into the file the script's own
+    header calls shareable.
+    """
+    secret = "hunter2-ZZ-9f3a1b7c4d"
+    entries, graph = _capture([
+        _json_entry("POST", "https://app.test/login", 401,
+                    post='{"username":"alice-at-example","password":"%s"}' % secret,
+                    body='{"error":"retry"}'),
+        _json_entry("POST", "https://app.test/login", 200,
+                    post='{"username":"alice-at-example","password":"%s"}' % secret,
+                    body='{"ok":true}'),
+    ])
+    kinds = [e.kind for edges in graph.edges_of(1).values() for e in edges]
+    assert "client-value" not in kinds, kinds
+
+
+def test_the_new_kind_adds_no_edges_to_the_other_flows(load, find):
+    """It is a fallback for what nothing else explains, so it must stay quiet.
+
+    Measured across every topology the suite has fixtures for: a fallback that
+    fires on ordinary captures would inflate every required set with edges that
+    are not dependencies at all.
+    """
+    for name in ("saml.har", "oauth.har", "form.har", "plain.har", "chrome.har"):
+        _, graph, _ = load(name)
+        found = [
+            (child, parent, edge.why)
+            for child in range(len(graph.entries))
+            for parent, edges in graph.edges_of(child).items()
+            for edge in edges
+            if edge.kind == "client-value"
+        ]
+        assert found == [], f"{name}: {found}"

@@ -1,6 +1,7 @@
 export type EdgeKind =
   | "redirect"
   | "token"
+  | "client-value"
   | "cookie"
   | "cookie-name"
   | "form-post"

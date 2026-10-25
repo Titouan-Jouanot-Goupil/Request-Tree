@@ -27,6 +27,7 @@ const NODE_HEIGHT = 66;
 const EDGE_COLOR: Record<string, string> = {
   redirect: "#39c5cf",
   token: "#ffb547",
+  "client-value": "#f778ba",
   cookie: "#3fb950",
   "cookie-name": "#3fb950",
   "form-post": "#a371f7",
@@ -140,6 +141,7 @@ function Flow({ view, onSelect, onExplain }: Props) {
         {[
           ["redirect", "3xx Location"],
           ["token", "value from a response"],
+          ["client-value", "value the page minted itself"],
           ["cookie", "Set-Cookie"],
           ["form-post", "form action"],
           ["referer", "navigation only"],

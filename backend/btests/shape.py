@@ -12,6 +12,7 @@ never date- or user-specific, or the case expires the moment the week changes.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -156,6 +157,55 @@ class extract(Check):
         )
 
 
-def looks_like_html(body: str) -> bool:
-    head = body[:4096].lower()
-    return "<html" in head or "<!doctype html" in head
+@dataclass(frozen=True)
+class is_html(Check):
+    """The response is an HTML document.
+
+    Worth stating rather than assuming: a target may just as well be a JSON API,
+    a CSV export or a file download, and a harness that insists on HTML cannot
+    test those at all.
+    """
+
+    label: str = "an HTML document"
+    advisory: bool = False
+
+    def run(self, body: str) -> Outcome:
+        head = body[:4096].lower()
+        ok = "<html" in head or "<!doctype html" in head
+        return Outcome(ok, self.label, "" if ok else f"starts {body[:90]!r}")
+
+
+@dataclass(frozen=True)
+class is_json(Check):
+    """The response parses as JSON, and here is its shape.
+
+    The digest is the point as much as the assertion. For an API target it is
+    the most useful line in the transcript: "list of 4, inner lists of 9/0/5/10"
+    says the payload is real and populated, where "200 OK" says almost nothing.
+    """
+
+    label: str = "valid JSON"
+    advisory: bool = False
+
+    def run(self, body: str) -> Outcome:
+        try:
+            data = json.loads(body)
+        except ValueError as error:
+            return Outcome(False, self.label, f"{error}; starts {body[:90]!r}")
+        return Outcome(True, self.label, _digest(data))
+
+
+def _digest(data, depth: int = 0) -> str:
+    """A one-line description of a parsed payload's structure."""
+    if isinstance(data, list):
+        if not data:
+            return "empty list"
+        if depth < 1 and all(isinstance(item, list) for item in data):
+            return f"list of {len(data)}, inner lengths " + "/".join(
+                str(len(item)) for item in data[:8]
+            )
+        return f"list of {len(data)}; first item: {_digest(data[0], depth + 1)}"
+    if isinstance(data, dict):
+        keys = ", ".join(sorted(data)[:8])
+        return f"object with {len(data)} key(s): {keys}"
+    return f"{type(data).__name__}"

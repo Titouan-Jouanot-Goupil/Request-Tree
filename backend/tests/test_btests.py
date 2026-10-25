@@ -436,13 +436,13 @@ def case_for(capture_name: str, *, status=200) -> CaptureCase:
         title="a synthetic sign-in through to a weekly timetable",
         capture=capture_name,
         target=Target(path="/week", pick="last", method="GET"),
-        capture_expect=CaptureExpectation(entry_count=3, creator="Firefox"),
+        capture_expect=CaptureExpectation(min_entries=3, creator="Firefox"),
         tree=TreeExpectation(
             root_label="credentials submitted",
             starts_at_login=True,
-            spine_length=2,
-            required=3,
-            ancestors=3,
+            spine_length_at_least=2,
+            required_at_least=3,
+            ancestors_at_least=3,
             edges=(("token", "ticket"),),
         ),
         replay=ReplayExpectation(
@@ -512,10 +512,10 @@ def test_analyse_and_generate_pass_on_a_well_formed_capture(context, site):
 def test_analyse_fails_loudly_when_the_tree_comes_out_the_wrong_shape(context, site):
     """The 10-vs-28 bug, in miniature: one number moves and nothing else does."""
     case = write_capture(context, site)
-    wrong = dataclasses.replace(case, tree=TreeExpectation(ancestors=99))
+    wrong = dataclasses.replace(case, tree=TreeExpectation(ancestors_at_least=99))
     stages.analyse(context, wrong)
     labels = [label for label, _, _ in context.failures]
-    assert labels == ["ancestors is 99"]
+    assert labels == ["ancestors is at least 99"]
     assert "the chain collapsed" in context.failures[0][1]
     assert all(blame == "code" for _, _, blame in context.failures)
 

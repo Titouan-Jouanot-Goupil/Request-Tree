@@ -24,6 +24,32 @@ def real_captures(root: Path = PROJECT) -> list[Path]:
     return sorted([*root.glob("*.har"), *(root / "captures").glob("*.har")])
 
 
+def capture_of_host(host: str, root: Path = PROJECT) -> Path | None:
+    """The available capture that recorded ``host``, if any.
+
+    Captures accumulate -- one per workflow under test -- so a test that asserts
+    facts about one particular site has to say which it means. Picking the first
+    file in the directory worked while there was only ever one, and silently
+    tested the wrong capture the moment a second arrived.
+
+    Matched on the raw bytes rather than by parsing: this runs at import time to
+    decide whether to skip, and parsing every capture to answer that would cost
+    seconds before a single test ran.
+    """
+    needle = host.encode()
+    for path in real_captures(root):
+        with path.open("rb") as handle:
+            # Carry the tail of each chunk forward, so a match straddling a
+            # boundary is still seen. Seeking backwards instead would re-read the
+            # same bytes forever once the remainder is shorter than the needle.
+            tail = b""
+            while chunk := handle.read(1 << 20):
+                if needle in tail + chunk:
+                    return path
+                tail = chunk[-len(needle) :]
+    return None
+
+
 #: Tests that need a real capture skip when there is none.
 REAL_HAR = next(iter(real_captures()), None)
 

@@ -34,14 +34,20 @@ class Target:
     pick: str = "last"
     method: str | None = None
     status: int | None = None
-    #: Assert the resolved index, as a canary for the capture being swapped.
-    #: Leave None for a capture you expect to re-export.
-    expect_index: int | None = None
 
 
 @dataclass(frozen=True)
 class CaptureExpectation:
-    entry_count: int | None = None
+    """Floors, not fingerprints.
+
+    A capture gets re-taken -- the account changes, the site adds a request, the
+    operator clicks one more time -- and the counts move without anything being
+    wrong. Pinning them exactly turns every re-capture into a failure that says
+    nothing. A floor still catches the thing worth catching: a capture that is
+    too thin to contain the workflow at all.
+    """
+
+    min_entries: int | None = None
     creator: str | None = None
 
 
@@ -49,15 +55,21 @@ class CaptureExpectation:
 class TreeExpectation:
     """The shape of the answer, as the API reports it.
 
-    `ancestors` is the one that earns its keep: it fell from 28 to 10 on one
-    machine and not another, and nothing else in the output moved.
+    The counts are floors, for the same reason as in CaptureExpectation: a
+    richer capture of the same workflow legitimately yields a longer chain. What
+    a floor still catches is the failure that matters -- a chain that collapsed.
+    `ancestors_at_least` is the one that earns its keep: it read 10 instead of 28
+    on one machine and not another, and nothing else in the output moved.
+
+    The structural fields below it stay exact. "Rooted at the sign-in" is either
+    true or it is a bug; there is no richer version of it.
     """
 
     root_label: str | None = None
     starts_at_login: bool | None = None
-    spine_length: int | None = None
-    required: int | None = None
-    ancestors: int | None = None
+    spine_length_at_least: int | None = None
+    required_at_least: int | None = None
+    ancestors_at_least: int | None = None
     #: (kind, needle) pairs that must appear among the chain's stated reasons,
     #: e.g. ("cookie", "shib_idp_session"). These are the individual edges a
     #: regression tends to drop silently.

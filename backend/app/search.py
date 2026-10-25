@@ -137,7 +137,7 @@ class EntryIndex:
         )
         self.fields["query"] = self.fields["query-name"] + "\n" + self.fields["query-value"]
         self.fields["body"] = "\n".join(
-            [self.fields["body-field"], self.fields["body-value"], entry.postTextPreview or ""]
+            [self.fields["body-field"], self.fields["body-value"], entry.postText or ""]
         )
         self.original = dict(self.fields)
         for key, value in self.fields.items():

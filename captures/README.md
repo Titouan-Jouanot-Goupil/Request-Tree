@@ -22,9 +22,13 @@ is not on this machine.
    `target="_blank"` navigations. Then export the whole log.
 2. Drop it in here with a short, shell-safe name: `agenda-si-etudiants.har`,
    not `example.com_Archive [26-10-20 14-28-28].har`.
-3. Copy `backend/btests/cases/10_agenda.py` to a new `cases/20_<name>.py` and
-   fill in the measured numbers. The comments in that file say where each one
-   comes from and how to obtain it for a new capture:
+3. Copy the closest existing case in `backend/btests/cases/` to a new
+   `cases/<nn>_<name>.py` and fill in the measured numbers. `10_agenda.py` is
+   the one to copy for a page reached through a redirect chain;
+   `20_river_login.py` for a JSON API; `21_river_session.py` for a flow whose
+   requests are linked by a value the page generated itself. The comments in
+   each say where every number comes from and how to obtain it for a new
+   capture:
 
        cd backend && python -m app.analyze_cli ../captures/<name>.har \
            --target-match /the/page/you/want

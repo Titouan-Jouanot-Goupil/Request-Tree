@@ -20,6 +20,7 @@ WEIGHTS = {
     "token": 1,
     "cookie": 1,
     "initiator": 1,
+    "client-value": 1,
     "form-post": 2,
     "cookie-name": 2,
     "referer": 4,
@@ -27,7 +28,15 @@ WEIGHTS = {
 }
 
 #: Kinds that mean "this request could not have succeeded without that one".
-MANDATORY = {"redirect", "token", "cookie", "cookie-name", "form-post", "initiator"}
+MANDATORY = {
+    "redirect",
+    "token",
+    "cookie",
+    "cookie-name",
+    "form-post",
+    "initiator",
+    "client-value",
+}
 
 #: Preference when choosing the single most proximate cause of a request.
 #: A cookie ranks low here on purpose: it is a *requirement*, not the trigger that
@@ -35,6 +44,7 @@ MANDATORY = {"redirect", "token", "cookie", "cookie-name", "form-post", "initiat
 SPINE_RANK = {
     "redirect": 0,
     "token": 1,
+    "client-value": 2,
     "form-post": 2,
     "initiator": 2,
     "referer": 3,
@@ -49,6 +59,7 @@ ROLE_BY_KIND = {
     "cookie": "cookie-grant",
     "cookie-name": "cookie-grant",
     "token": "token-exchange",
+    "client-value": "client-state",
     "form-post": "form-submit",
     "initiator": "request",
     "referer": "navigation",
@@ -114,7 +125,9 @@ class DependencyGraph:
             self._edge_redirect(i, entry)
             self._edge_initiator(i, raw_entries[i])
             self._edge_cookies(i, entry)
-            self._edge_tokens(i, entry)
+            # Values no response produced are handed on to the next pass: either
+            # they came from outside the capture, or the client minted them.
+            self._edge_client_value(i, entry, self._edge_tokens(i, entry))
             self._edge_form_post(i, entry)
             self._edge_referer(i, entry)
             # Only as a fallback: if nothing else explains this request, look for
@@ -154,7 +167,12 @@ class DependencyGraph:
             if j is not None:
                 self._add(i, j, "cookie-name", f"cookie {name} (value since rotated)")
 
-    def _edge_tokens(self, i: int, entry: har.Entry) -> None:
+    def _edge_tokens(self, i: int, entry: har.Entry) -> list[tuple[str, str, str, str]]:
+        """Values traced to the response that produced them.
+
+        Returns the candidates no response accounts for, for the next pass.
+        """
+        unexplained = []
         for location, name, value, raw in token_candidates(entry):
             # Nearest earlier producer, not the earliest: the value was handed to
             # you by the response just before, not by a page 200 requests back.
@@ -175,6 +193,54 @@ class DependencyGraph:
                         },
                     )
                     break
+            else:
+                unexplained.append((location, name, value, raw))
+        return unexplained
+
+    def _edge_client_value(
+        self, i: int, entry: har.Entry, unexplained: list[tuple[str, str, str, str]]
+    ) -> None:
+        """A distinctive value this request shares with an earlier one, that no
+        response ever produced.
+
+        Something had to mint it, and if no response did then the page did: a
+        client-side session identifier, an idempotency key, a PKCE verifier, a
+        correlation id. The requests that share it are not independent -- the
+        later one only means anything because the earlier one established the
+        value -- so this is as mandatory as a token handed over by the server,
+        and a replay has to send one value to both.
+
+        Without this a whole class of modern application has no visible
+        dependencies at all. A page that signs in, encrypts the result under an
+        id it generated, stores it and reads it back shows up as a set of
+        unrelated requests, because every link between them went through the
+        browser's memory rather than over HTTP.
+        """
+        for location, name, value, raw in unexplained:
+            # A credential is not a correlation id. The human supplied it, the
+            # page did not mint it, and two sign-ins sharing a password says
+            # nothing about one depending on the other. Letting these through
+            # also had a nastier consequence: downstream, a minted value is
+            # emitted with the captured value as its default, which would put a
+            # real password back into the generated script.
+            if CREDENTIAL_PARAM.search(name or "") or IDENTITY_PARAM.search(name or ""):
+                continue
+            j = self.index.latest_before(self.index.sent_values.get(value, []), i)
+            if j is None:
+                continue
+            self._add(
+                i,
+                j,
+                "client-value",
+                f'{location} "{name}" was minted by the page and first sent by #{j}',
+                {
+                    "location": location,
+                    "name": name,
+                    "value": value,
+                    "raw": raw,
+                    "source": "client",
+                },
+            )
 
     def _edge_form_post(self, i: int, entry: har.Entry) -> None:
         if entry.method != "POST":

@@ -1,4 +1,5 @@
 """The curl export has to actually run, with live values rather than stale ones."""
+import json
 import os
 import re
 import shutil
@@ -8,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from app import replay
-from app.graph import build_view
+from app import har, replay
+from app.graph import DependencyGraph, build_view
 
 BASH = shutil.which("bash")
 needs_bash = pytest.mark.skipif(BASH is None, reason="bash not available")
@@ -476,3 +477,172 @@ def test_a_chain_without_a_login_needs_no_variables(load):
     assert replay.credential_vars(graph, steps) == []
     script = replay.as_curl_script(graph, steps, target, chain=spine)
     assert "RT_" not in script
+
+
+@needs_bash
+def test_a_large_request_body_is_sent_whole(load, tmp_path):
+    """A body cut in half is not a smaller request, it is an invalid one.
+
+    Found by a business test against a real app: the request body was taken
+    from a 4000-character field meant for display, so a 16 KB JSON payload
+    reached the script with its last string unterminated. The server answered
+    400 and the step before it looked fine, which is the worst way for this to
+    fail -- the replay carried on and the chain's own target still worked,
+    because the record it loaded had been stored by the browser earlier.
+    """
+    blob = "A1b2C3d4" * 3000  # 24 KB, well past the old limit
+    raw = json.dumps(
+        {
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "synthetic"},
+                "pages": [],
+                "entries": [
+                    {
+                        "startedDateTime": "2026-10-20T10:00:00.000+02:00",
+                        "time": 5,
+                        "request": {
+                            "method": "POST",
+                            "url": "https://api.test/store",
+                            "httpVersion": "HTTP/1.1",
+                            "headers": [
+                                {
+                                    "name": "Content-Type",
+                                    "value": "application/json",
+                                }
+                            ],
+                            "cookies": [],
+                            "queryString": [],
+                            "headersSize": -1,
+                            "bodySize": -1,
+                            "postData": {
+                                "mimeType": "application/json",
+                                "text": json.dumps({"ciphertext": blob}),
+                            },
+                        },
+                        "response": {
+                            "status": 200,
+                            "statusText": "",
+                            "httpVersion": "HTTP/1.1",
+                            "headers": [],
+                            "cookies": [],
+                            "content": {
+                                "size": 2,
+                                "mimeType": "application/json",
+                                "text": "{}",
+                            },
+                            "redirectURL": "",
+                            "headersSize": -1,
+                            "bodySize": -1,
+                        },
+                        "cache": {},
+                        "timings": {"send": 0, "wait": 3, "receive": 2},
+                    }
+                ],
+            }
+        }
+    ).encode()
+
+    entries, meta = har.parse(raw)
+    assert entries[0].postText and blob in entries[0].postText, "the body was clipped"
+    assert not entries[0].postTextTruncated
+
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    script = replay.as_curl_script(graph, [0], 0, chain=[0])
+    assert blob in script, "the script sends a shortened body"
+
+    # And what it sends has to still be the JSON the server expects, once the
+    # shell has finished with the quoting.
+    path = tmp_path / "echo.sh"
+    body = re.search(r"--data-raw (\".*\"|'.*') \\", script, re.S)
+    assert body, script[:400]
+    path.write_text(f"set -uo pipefail\nprintf '%s' {body.group(1)}\n")
+    done = subprocess.run([BASH, str(path)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {"ciphertext": blob}
+
+
+def test_a_body_too_large_even_for_the_generous_cap_is_flagged(monkeypatch):
+    """Something has to give at some size; it must not give silently."""
+    from app import har as har_module
+
+    monkeypatch.setattr(har_module, "MAX_POST_TEXT", 64)
+    entry = {
+        "startedDateTime": "2026-10-20T10:00:00.000+02:00",
+        "time": 1,
+        "request": {
+            "method": "POST", "url": "https://api.test/x", "httpVersion": "HTTP/1.1",
+            "headers": [], "cookies": [], "queryString": [],
+            "headersSize": -1, "bodySize": -1,
+            "postData": {"mimeType": "application/json", "text": "x" * 500},
+        },
+        "response": {
+            "status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+            "headers": [], "cookies": [],
+            "content": {"size": 0, "mimeType": "application/json", "text": ""},
+            "redirectURL": "", "headersSize": -1, "bodySize": -1,
+        },
+        "cache": {}, "timings": {"send": 0, "wait": 1, "receive": 0},
+    }
+    raw = json.dumps(
+        {"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [], "entries": [entry]}}
+    ).encode()
+    entries, _ = har.parse(raw)
+    assert len(entries[0].postText) == 64
+    assert entries[0].postTextTruncated is True
+
+
+def test_credentials_are_lifted_out_of_a_json_body(load):
+    """A JSON login is a login.
+
+    The RT_* variables were only substituted into form-urlencoded bodies, so a
+    capture like this produced a script whose header demanded credentials, whose
+    guard refused to start without them, and which then sent the captured ones
+    anyway -- in a file that same header describes as safe to share.
+    """
+    raw = json.dumps(
+        {
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "synthetic"},
+                "pages": [],
+                "entries": [
+                    {
+                        "startedDateTime": "2026-10-20T10:00:00.000+02:00",
+                        "time": 5,
+                        "request": {
+                            "method": "POST",
+                            "url": "https://api.test/login",
+                            "httpVersion": "HTTP/1.1",
+                            "headers": [
+                                {"name": "Content-Type", "value": "application/json"}
+                            ],
+                            "cookies": [],
+                            "queryString": [],
+                            "headersSize": -1,
+                            "bodySize": -1,
+                            "postData": {
+                                "mimeType": "application/json",
+                                "text": '{"username":"alice","password":"hunter2ZZ"}',
+                            },
+                        },
+                        "response": {
+                            "status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+                            "headers": [], "cookies": [],
+                            "content": {"size": 2, "mimeType": "application/json", "text": "{}"},
+                            "redirectURL": "", "headersSize": -1, "bodySize": -1,
+                        },
+                        "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+                    }
+                ],
+            }
+        }
+    ).encode()
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    script = replay.as_curl_script(graph, [0], 0, chain=[0])
+
+    assert "hunter2ZZ" not in script and "alice" not in script
+    assert "${RT_USERNAME}" in script and "${RT_PASSWORD}" in script
+    # And the guard still refuses to start without them.
+    assert 'RT_USERNAME:?' in script and 'RT_PASSWORD:?' in script

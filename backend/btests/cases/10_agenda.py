@@ -23,22 +23,28 @@ The flow: CAS form login -> Shibboleth SAML2 (POST binding) -> ASP.NET session
 -> an OpenPortal `.asp` page carrying the week's schedule. 356 requests, of which
 28 are mandatory and 13 form the chain.
 
-Every number here was measured, and each one has caught a real regression:
+Every floor here was measured, and each one has caught a real regression:
 
-  spine_length  13   a shortest-path walk collapses this to 2, because a
-                     session cookie set early creates a cheap edge to the end.
-  ancestors     28   this read 10 on one machine and 28 on another for weeks.
-                     The cause was a bare trailing `?` in a redirect URL, which
-                     Python 3.12's urljoin keeps and 3.14's drops. Nothing else
-                     in the output moved, which is what made it so hard to find.
-  the edges          the SAMLResponse token lives in the body of an aborted
-                     request (status 0, no mime type). Gating body scanning on a
-                     textual mime type silently deletes the entire SSO hop.
+  spine_length  >=13  a shortest-path walk collapses this to 2, because a
+                      session cookie set early creates a cheap edge to the end.
+  ancestors     >=28  this read 10 on one machine and 28 on another for weeks.
+                      The cause was a bare trailing `?` in a redirect URL, which
+                      Python 3.12's urljoin keeps and 3.14's drops. Nothing else
+                      in the output moved, which is what made it so hard to find.
+  the edges           the SAMLResponse token lives in the body of an aborted
+                      request (status 0, no mime type). Gating body scanning on a
+                      textual mime type silently deletes the entire SSO hop.
+
+They are floors rather than exact values because a re-capture of the same
+workflow proved the point: the counts went 356 -> 482 requests and 28 -> 34
+ancestors simply because the operator clicked around more, while every
+structural fact -- the root, the 13 hops, both load-bearing edges -- held. Exact
+counts would have reported four failures and no information.
 """
 from __future__ import annotations
 
 from ..case import CaptureCase, CaptureExpectation, ReplayExpectation, Target, TreeExpectation
-from ..shape import absent, contains, contains_all, count_at_least, extract, matches
+from ..shape import absent, contains, contains_all, count_at_least, extract, is_html, matches
 
 #: The schedule is a weekly grid, so every day heads a column. Structural, and
 #: independent of the date -- which matters, because a live run shows the current
@@ -55,16 +61,18 @@ CASE = CaptureCase(
         # earlier, and that is a different request with a different chain.
         path="/Eplug/Agenda/Agenda.asp",
         pick="last",
+        # The agenda app also POSTs to its own URL to change the week shown, and
+        # that is a different request with a longer chain. The page arrived at by
+        # navigation is the one this case is about.
         method="GET",
-        expect_index=305,
     ),
-    capture_expect=CaptureExpectation(entry_count=356, creator="Firefox"),
+    capture_expect=CaptureExpectation(min_entries=300, creator="Firefox"),
     tree=TreeExpectation(
         root_label="credentials submitted",
         starts_at_login=True,
-        spine_length=13,
-        required=28,
-        ancestors=28,
+        spine_length_at_least=13,
+        required_at_least=28,
+        ancestors_at_least=28,
         edges=(
             # The Shibboleth session the IdP grants after the password is accepted.
             ("cookie", "shib_idp_session"),
@@ -75,6 +83,7 @@ CASE = CaptureCase(
     replay=ReplayExpectation(
         status=200,
         shape=(
+            is_html(),
             # The grid itself. Five would be a working week; all seven is this
             # application's "semaine complete" view.
             contains_all(WEEKDAYS, label="weekday column headers"),

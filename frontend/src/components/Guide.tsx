@@ -260,6 +260,21 @@ function Reading() {
           </tr>
           <tr>
             <td className="k">
+              <span className="kind-tag client-value">client-value</span>
+            </td>
+            <td className="v">
+              both requests send the same distinctive value, and <em>no response anywhere in
+              the capture produced it</em> — so the page generated it itself: a client-side
+              session id, an idempotency key, a PKCE verifier, a correlation id. The later
+              request only means anything because the earlier one established the value, so a
+              replay has to send one value to both. Without this kind, an app that encrypts
+              its data under an id it invented and stores it looks like a handful of unrelated
+              requests, because every link between them went through the browser's memory
+              instead of over the wire.
+            </td>
+          </tr>
+          <tr>
+            <td className="k">
               <span className="kind-tag referer">referer</span>
             </td>
             <td className="v">

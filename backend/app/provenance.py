@@ -141,6 +141,17 @@ class ResponseIndex:
         for i, e in enumerate(entries):
             self.by_url[har.normalize_url(e.url)].append(i)
 
+        # What each *request* sent, which is a different question from what a
+        # response produced: it is how a value the client minted itself can be
+        # traced at all. Only candidates distinctive enough to attribute are
+        # indexed, by the same filter the token scan uses, so an ordinary
+        # repeated parameter never links two requests together.
+        self.sent_values: dict[str, list[int]] = collections.defaultdict(list)
+        for i, e in enumerate(entries):
+            for _, _, value, _ in token_candidates(e):
+                if i not in self.sent_values[value]:
+                    self.sent_values[value].append(i)
+
     def emitted(self, index: int, value: str) -> str | None:
         """Where response ``index`` emitted ``value`` -- a header, a body, or nowhere."""
         if value in self.header_blobs[index]:

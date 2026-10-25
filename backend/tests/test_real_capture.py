@@ -12,18 +12,16 @@ import pytest
 
 from app import har
 from app.graph import DependencyGraph, build_view
+from conftest import capture_of_host
 
-#: The capture lives in ``captures/``, deliberately outside fixtures. The project
-#: root is still searched: that is where this project's capture lived before
-#: ``captures/`` existed, and a stray one there should not go unnoticed.
-_PROJECT = Path(__file__).resolve().parents[2]
-REAL_HAR = next(
-    iter(sorted([*_PROJECT.glob("*.har"), *(_PROJECT / "captures").glob("*.har")])),
-    None,
-)
+#: Everything here asserts facts about one specific capture -- the CAS ->
+#: Shibboleth -> ASP.NET flow -- so it has to ask for that one by name rather
+#: than take whichever capture happens to sort first. With several captures
+#: present, the alternative is this file quietly testing the wrong one.
+REAL_HAR = capture_of_host("cas.imtbs-tsp.eu")
 
 pytestmark = pytest.mark.skipif(
-    REAL_HAR is None, reason="no real capture in captures/ or the project root"
+    REAL_HAR is None, reason="no capture of the CAS/Shibboleth flow in captures/"
 )
 
 

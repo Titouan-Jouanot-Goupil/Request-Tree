@@ -25,6 +25,7 @@
 
   --kind-redirect: #39c5cf;
   --kind-token: #ffb547;
+  --kind-client: #f778ba;
   --kind-cookie: #3fb950;
   --kind-form: #a371f7;
   --kind-weak: #6b7686;
@@ -333,6 +334,7 @@ code, .mono { font-family: var(--mono); }
 }
 .kind-tag.redirect { color: var(--kind-redirect); border-color: #1f4a4f; }
 .kind-tag.token { color: var(--kind-token); border-color: #4a3a16; }
+.kind-tag.client-value { color: var(--kind-client); border-color: #52223c; }
 .kind-tag.cookie, .kind-tag.cookie-name { color: var(--kind-cookie); border-color: #1d4026; }
 .kind-tag.form-post, .kind-tag.initiator { color: var(--kind-form); border-color: #3a2a52; }
 .kind-tag.referer, .kind-tag.body-link { color: var(--kind-weak); }
@@ -408,6 +410,7 @@ pre.body {
 .edge-chip.on-spine { pointer-events: all; }
 .edge-chip.redirect { color: var(--kind-redirect); border-color: #1f4a4f; }
 .edge-chip.token { color: var(--kind-token); border-color: #4a3a16; }
+.edge-chip.client-value { color: var(--kind-client); border-color: #52223c; }
 .edge-chip.cookie, .edge-chip.cookie-name { color: var(--kind-cookie); border-color: #1d4026; }
 .edge-chip.form-post, .edge-chip.initiator { color: var(--kind-form); border-color: #3a2a52; }
 .edge-chip.referer, .edge-chip.body-link { color: var(--kind-weak); }

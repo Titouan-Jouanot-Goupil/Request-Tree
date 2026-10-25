@@ -98,6 +98,14 @@ def create(raw: bytes, filename: str) -> dict:
         body = graph.index.bodies[i]
         record["bodyPreview"] = body[:limit] if body else None
         record["bodyTruncated"] = bool(body) and len(body) > limit
+        # The full request body is kept in memory for replay but is not worth
+        # storing at full size for display; the inspector gets a short copy
+        # under the name it already reads.
+        post = record.pop("postText", None)
+        record["postTextPreview"] = post[:4000] if post else None
+        record["postTextTruncated"] = record["postTextTruncated"] or bool(
+            post and len(post) > 4000
+        )
         entry_payload.append(record)
 
     hosts: dict[str, int] = {}

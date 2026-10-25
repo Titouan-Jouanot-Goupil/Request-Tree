@@ -15,7 +15,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import MAX_BODY_SCAN
+from .config import MAX_BODY_SCAN, MAX_POST_TEXT
 
 #: Mime types whose base64 payload is worth decoding. Binary payloads never
 #: carry tokens, so decoding them would only waste time and memory.
@@ -122,6 +122,31 @@ def redirect_target(entry: dict) -> str | None:
         return None
 
 
+def query_pairs(request: dict, url: str) -> list[dict]:
+    """Query parameters, from the export or from the URL itself.
+
+    HAR 1.2 says an exporter must list these, and the browsers do. Not every
+    tool that writes a HAR does, though, and a request whose query is only in
+    its URL would otherwise carry no values at all -- so every ticket, code and
+    token passed as a query parameter would stop being traceable, which looks
+    exactly like a capture with no dependencies in it.
+    """
+    listed = [
+        {"name": q.get("name") or "", "value": q.get("value") or ""}
+        for q in (request.get("queryString") or [])
+        if isinstance(q, dict)
+    ]
+    if listed:
+        return listed
+    query = urllib.parse.urlsplit(url).query
+    if not query:
+        return []
+    return [
+        {"name": name, "value": value}
+        for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True)
+    ]
+
+
 def post_params(entry: dict) -> list[dict]:
     """Request body parameters, whatever the encoding.
 
@@ -194,7 +219,12 @@ class Entry:
     reqCookies: list[dict]
     postMime: str | None
     postParams: list[dict]
-    postTextPreview: str | None
+    #: The request body as captured. Generously capped rather than previewed:
+    #: this is what a replay sends, and a body cut in half is not a shorter
+    #: request, it is an invalid one. The inspector gets a short copy of it,
+    #: made at store time -- the same split already used for response bodies.
+    postText: str | None
+    postTextTruncated: bool
     status: int
     statusText: str
     respHeaders: list[dict]
@@ -323,11 +353,7 @@ def _normalize(index: int, raw: dict) -> Entry:
         scheme=scheme,
         host=host,
         path=path,
-        query=[
-            {"name": q.get("name") or "", "value": q.get("value") or ""}
-            for q in (request.get("queryString") or [])
-            if isinstance(q, dict)
-        ],
+        query=query_pairs(request, url),
         httpVersion=request.get("httpVersion") or "",
         reqHeaders=[h for h in (request.get("headers") or []) if isinstance(h, dict)],
         reqCookies=[
@@ -337,7 +363,8 @@ def _normalize(index: int, raw: dict) -> Entry:
         ],
         postMime=post.get("mimeType"),
         postParams=post_params(raw),
-        postTextPreview=post_text[:4000] if post_text else None,
+        postText=post_text[:MAX_POST_TEXT] if post_text else None,
+        postTextTruncated=bool(post_text) and len(post_text) > MAX_POST_TEXT,
         status=status,
         statusText=response.get("statusText") or "",
         respHeaders=[h for h in (response.get("headers") or []) if isinstance(h, dict)],

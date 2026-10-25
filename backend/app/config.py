@@ -44,6 +44,12 @@ BODY_PREVIEW_KB = _int("BODY_PREVIEW_KB", 64)
 TOKEN_LOOKBACK = _int("TOKEN_LOOKBACK", 500)
 MAX_BODY_SCAN = _int("MAX_BODY_SCAN", 4_000_000)
 
+# Largest request body kept verbatim, in bytes. This is the body a generated
+# replay script sends, so the limit is about memory rather than display: a
+# truncated body is an invalid request, not a smaller one. 256 KB covers form
+# posts, JSON payloads and the base64 blobs real applications send.
+MAX_POST_TEXT = _int("MAX_POST_TEXT", 262_144)
+
 # 0 disables the retention sweep.
 SESSION_RETENTION_DAYS = _int("SESSION_RETENTION_DAYS", 30)
 
