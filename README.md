@@ -151,6 +151,12 @@ client-minted identifiers alike are read from the environment with no default,
 so a script that is shared is not a credential — and the suite asserts that,
 rather than assuming it.
 
+Run a script with nothing set and it lists every value it needs, explains each
+one, and stops without sending anything. `RT_PASSWORD` explains itself;
+`RT_SESSION_ID` does not, so the script says where the value comes from, which
+step establishes it, and how to generate one. The same ground is covered in the
+app under **Guide → Values the script asks for**.
+
 The counts a case asserts are floors, not fingerprints. A re-capture of the same
 workflow took the agenda case from 356 to 482 requests and 28 to 34 ancestors
 purely because the operator clicked around more; every structural fact held.

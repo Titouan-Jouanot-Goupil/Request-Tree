@@ -86,6 +86,11 @@ export default function CriticalPath({
   }
 
   const dynamicValues = (script?.match(/^\w+="\$\(grab /gm) ?? []).length;
+  // Read from the script's own declarations rather than guessed at here, so the
+  // two can never disagree about what running it will ask for.
+  const needed = [...(script?.matchAll(/^need (RT_[A-Z0-9_]+)/gm) ?? [])].map(
+    (match) => match[1],
+  );
 
   return (
     <div className="chain">
@@ -174,6 +179,23 @@ export default function CriticalPath({
               </>
             )}
           </p>
+
+          {needed.length > 0 && (
+            <p className="muted script-note">
+              It carries no secrets: running it asks for{" "}
+              {needed.map((name, index) => (
+                <span key={name}>
+                  {index > 0 && (index === needed.length - 1 ? " and " : ", ")}
+                  <code>{name}</code>
+                </span>
+              ))}{" "}
+              and sends nothing until it has {needed.length === 1 ? "it" : "them"}. Run it
+              with none set and it explains each one.{" "}
+              <button className="link" onClick={() => onExplain("inputs")}>
+                What goes in each?
+              </button>
+            </p>
+          )}
         </>
       )}
 

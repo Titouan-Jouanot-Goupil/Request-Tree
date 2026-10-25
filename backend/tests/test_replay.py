@@ -644,8 +644,10 @@ def test_credentials_are_lifted_out_of_a_json_body(load):
 
     assert "hunter2ZZ" not in script and "alice" not in script
     assert "${RT_USERNAME}" in script and "${RT_PASSWORD}" in script
-    # And the guard still refuses to start without them.
-    assert 'RT_USERNAME:?' in script and 'RT_PASSWORD:?' in script
+    # And the script still refuses to start without them, explaining each.
+    assert "need RT_USERNAME " in script and "need RT_PASSWORD " in script
+    assert "the account name you sign in to" in script
+    assert "scrubbed this field" in script
 
 
 def _minted_capture() -> bytes:
@@ -697,12 +699,15 @@ def test_a_minted_identifier_is_never_written_into_the_script():
 
     assert minted not in script, "the captured identifier is in the script"
     # Required, with no default to fall back on.
-    assert "${RT_SESSION_ID:?" in script
+    assert "need RT_SESSION_ID " in script
     assert "${RT_SESSION_ID:-" not in script
     # And both steps read the one variable, so they cannot disagree.
     assert script.count("${RT_SESSION_ID}") == 2
-    # The note has to say why, or the next reader just adds the default back.
-    assert "bearer value" in script
+    # The explanation has to say what the value is and why it is not here, or
+    # the next reader cannot tell what to supply and just adds the default back.
+    assert "identifier your own browser generated" in script
+    assert "enough on its own to read" in script
+    assert "openssl rand -hex" in script, "no way to produce one is offered"
 
 
 @needs_bash
@@ -784,7 +789,7 @@ def test_a_minted_url_stays_inline_while_an_opaque_identifier_is_demanded():
     # The URL is carried; the identifier is demanded.
     assert service in script
     assert opaque not in script
-    assert "${RT_SESSION_ID:?" in script
+    assert "need RT_SESSION_ID " in script
     assert "RT_SERVICE" not in script
     assert re.search(r"\$\{RT_[A-Z0-9_]+:-", script) is None, "nothing may be defaulted"
 
@@ -890,3 +895,61 @@ def test_a_value_produced_late_stays_literal_in_the_steps_before_it():
     step_one = script.split("# --- step 2/")[0]
     assert shared in step_one, "step 1 must keep the captured literal"
     assert "REFURL" not in step_one, "step 1 cannot read a variable set later"
+
+
+@needs_bash
+def test_every_value_the_script_asks_for_is_explained_where_it_fails(load, tmp_path):
+    """A name is not an instruction.
+
+    "password" explains itself; "session_id" does not, and the two obvious
+    guesses about it -- that it is a secret you were issued, or that it is fixed
+    -- are both wrong. So each value carries its explanation, and the
+    explanation is what you see at the moment it is missing, rather than buried
+    in a comment you would only read if you already knew to look.
+    """
+    entries, graph, _ = load("form.har")
+    target = len(entries) - 1
+    spine, _ = graph.spine(target)
+    script = replay.as_curl_script(
+        graph, sorted(graph.required_set(spine)), target, chain=spine
+    )
+
+    declared = re.findall(r"^need (RT_[A-Z0-9_]+) ", script, re.M)
+    assert declared, "this chain signs in, so it must ask for something"
+
+    path = tmp_path / "chain.sh"
+    path.write_text(script)
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("RT_")}
+    environment["TMPDIR"] = str(tmp_path)
+    done = subprocess.run(
+        [BASH, str(path)], capture_output=True, text=True, env=environment, timeout=30
+    )
+
+    assert done.returncode == 1
+    # Every one is reported, not just the first: finding out one per run against
+    # a remote server wastes an afternoon.
+    for variable in declared:
+        assert f"missing: {variable}" in done.stderr, variable
+    # Each with something to act on, not just its name.
+    body = done.stderr.split("missing: ")[1:]
+    for chunk in body:
+        assert len(chunk.strip().splitlines()) > 1, f"no explanation: {chunk[:60]}"
+    assert "Nothing has been sent yet." in done.stderr
+    assert "step 01" not in done.stdout
+
+
+def test_an_explanation_names_the_step_that_establishes_a_minted_value():
+    """The fact that makes a minted identifier usable: it does not pre-exist."""
+    minted, raw = _minted_capture()
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(1)
+    steps = sorted(graph.required_set(spine))
+    notes = dict(replay.input_notes(graph, steps, replay._Bindings(graph, steps)))
+
+    note = notes["RT_SESSION_ID"]
+    assert "your own browser generated" in note
+    assert "Step 1 (POST /api/store)" in note, note
+    assert "any value works" in note
+    assert "openssl rand -hex" in note
+    assert minted not in note, "the explanation leaks the value it is protecting"

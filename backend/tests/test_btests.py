@@ -641,7 +641,7 @@ def test_a_script_carrying_a_value_it_should_be_given_is_a_failure(context, site
     stages.generate(context, case)
     assert context.failures == [], context.failures
     script = context.state["script"]
-    assert "${RT_PASSWORD:?" in script, "the generator stopped requiring it"
+    assert "need RT_PASSWORD " in script, "the generator stopped requiring it"
     assert stages._OPTIONAL_VAR.findall(script) == [], "a real script has no defaults"
 
     # And the check fires on the shape it is there to catch.
@@ -697,9 +697,7 @@ def test_a_replay_that_made_no_request_is_not_blamed_on_the_live_site():
     aborted on its own first line. Blaming upstream for that sends the reader to
     look at a site that is working perfectly.
     """
-    missing_input = (
-        "/tmp/x/chain.sh: line 106: RT_EMAIL: missing -- rerun as RT_EMAIL=... $0\n"
-    )
+    missing_input = "\nmissing: RT_EMAIL\n      the account name you sign in to x with.\n"
     own_fault = "/tmp/x/chain.sh: line 173: REFURL: unbound variable\n"
 
     assert stages._MISSING_INPUT.findall(missing_input) == ["RT_EMAIL"]

@@ -43,10 +43,13 @@ _ABSENT = re.compile(r"^note: (\S+) is not in the response", re.M)
 #: extractor rather than a change upstream, so this one is ours to fix.
 _UNPARSEABLE = re.compile(r"^warning: (\S+) is named in", re.M)
 _CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
-#: `${RT_X:?...}` -- the script will not start without it.
-_REQUIRED_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):\?")
-#: The guard the script prints when an input it needs is unset or empty.
-_MISSING_INPUT = re.compile(r"^\S*: line \d+: (RT_[A-Z0-9_]+): missing", re.M)
+#: The script's own declaration of what it must be given, one `need` per value.
+#: Read from there rather than from the substitution sites: those differ in form
+#: between a credential and a minted identifier, and this is the single list the
+#: script itself acts on.
+_REQUIRED_VAR = re.compile(r"^need (RT_[A-Z0-9_]+)", re.M)
+#: What the script prints for each input it needs and was not given.
+_MISSING_INPUT = re.compile(r"^missing: (RT_[A-Z0-9_]+)", re.M)
 #: `${RT_X:-default}` -- the script carrying a value it should be given. There
 #: should never be one of these; the check below is what keeps it that way.
 _OPTIONAL_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):-")
@@ -250,8 +253,8 @@ def generate(context, case: CaptureCase) -> None:
     context.state["script"] = script
     steps = script.count("\ncurl \\")
     grabs = len(re.findall(r'^\w+="\$\(grab ', script, re.M))
-    # `:?` means the script refuses to start without it. Nothing should ever be
-    # `:-`, which would mean the script carries the value itself.
+    # A `need` line per value the script must be given. Nothing should ever be
+    # `${RT_X:-...}`, which would mean the script carries the value itself.
     variables = sorted(set(_REQUIRED_VAR.findall(script)))
     defaulted = sorted(set(_OPTIONAL_VAR.findall(script)))
     context.state["credential_vars"] = variables

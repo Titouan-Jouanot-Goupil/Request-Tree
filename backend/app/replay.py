@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import textwrap
 
 from .graph import CREDENTIAL_PARAM, IDENTITY_PARAM, DependencyGraph
 
@@ -99,9 +100,10 @@ class _Bindings:
         self.extractions: dict[int, list[tuple[str, str, str, str]]] = {}
         # step index -> [comment] for values this chain cannot produce
         self.external: dict[int, list[str]] = {}
-        # [(variable, name, value)] set once before the first request: values the
-        # page minted itself, which no response can be asked for
-        self.minted: list[tuple[str, str, str]] = []
+        # [(variable, name, value, establishing step)] -- values the page minted
+        # itself, which no response can be asked for. The step is the one that
+        # first sends it, and so the one that tells the server it exists.
+        self.minted: list[tuple[str, str, str, int | None]] = []
 
         taken: set[str] = set()
         seen_values: set[str] = set()
@@ -135,7 +137,9 @@ class _Bindings:
                         # environment and a bare SESSION_ID would quietly pick
                         # up whatever the caller happens to have exported.
                         variable = _unique_env_name(name, taken)
-                        self.minted.append((variable, name, value))
+                        self.minted.append(
+                            (variable, name, value, self.position.get(parent))
+                        )
                         # Assigned before the first request, so always in scope.
                         for literal in (raw, value):
                             if len(literal) >= _MIN_SUBSTITUTION:
@@ -384,6 +388,182 @@ grab() {
 '''
 
 
+_NEED = r'''
+# The values this script will not supply for itself. A name alone is a poor
+# instruction -- "password" is obvious, "session_id" is not -- so each one is
+# explained here, and the explanation is what you see if you leave it out.
+#
+# All of them are reported at once. Discovering them one run at a time, against
+# a remote server, is a waste of everyones afternoon.
+MISSING=0
+need() {
+  local name="$1" what="$2"
+  if [ -n "${!name-}" ]; then
+    return 0
+  fi
+  MISSING=$((MISSING + 1))
+  printf '\nmissing: %s\n' "$name" >&2
+  while IFS= read -r line; do
+    printf '      %s\n' "$line" >&2
+  done <<EOF
+$what
+EOF
+}
+'''
+
+
+_NEED_EPILOGUE = r'''
+if [ "$MISSING" != 0 ]; then
+  printf '\n%s value(s) missing. Supply them on the command line:\n\n' "$MISSING" >&2
+  printf '    %s %s\n\n' "$NEEDED" "$0" >&2
+  printf 'Nothing has been sent yet.\n' >&2
+  exit 1
+fi
+'''
+
+
+def _shape_hint(value: str) -> str:
+    """How to produce a value of the same shape as the captured one.
+
+    The shape is all that is disclosed -- how long it is and which characters it
+    uses -- which is what someone needs in order to generate a compatible
+    replacement, and is not the value itself.
+    """
+    if re.fullmatch(r"[0-9a-fA-F]{8,}", value) and len(value) % 2 == 0:
+        return f"openssl rand -hex {len(value) // 2}"
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", value) and value.count("-") == 4:
+        return "uuidgen"
+    return f"openssl rand -hex 32   (the captured one was {len(value)} characters)"
+
+
+def _wrap(paragraphs: list[str], width: int = 68) -> str:
+    """Join explanation paragraphs, each wrapped to stay readable when indented.
+
+    Hostnames and URLs must not be broken: `cas.imtbs-tsp.eu` split across two
+    lines at the hyphen stops being something you can recognise or paste.
+    """
+    return "\n".join(
+        textwrap.fill(
+            paragraph, width=width, break_on_hyphens=False, break_long_words=False
+        )
+        for paragraph in paragraphs
+        if paragraph
+    )
+
+
+def _listed(items: list[str]) -> str:
+    """`a`, `a and b`, `a, b and c`."""
+    items = list(dict.fromkeys(items))
+    if len(items) <= 1:
+        return items[0] if items else ""
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _sent_at(uses: list[tuple[int, str]]) -> str:
+    """Which steps send a value: `sent at step 7`, `sent at steps 7 and 20`."""
+    steps = [str(step) for step, _ in uses]
+    plural = "step" if len(steps) == 1 else "steps"
+    return f"sent at {plural} {_listed(steps)}"
+
+
+def _explain_credential(name: str, uses: list[tuple[int, str]]) -> str:
+    """What to put in a credential variable."""
+    hosts = _listed([host for _, host in uses])
+    if CREDENTIAL_PARAM.search(name):
+        return _wrap([
+            f'the password for that account -- field "{name}", {_sent_at(uses)}.',
+            "The browser scrubbed this field when it exported the capture, so there is "
+            "no captured value to fall back on even if one were wanted.",
+        ])
+    return _wrap([
+        f"the account name you sign in to {hosts} with "
+        f'-- field "{name}", {_sent_at(uses)}.',
+        "Normally the one you would type into that site yourself.",
+    ])
+
+
+def _explain_minted(
+    name: str, value: str, graph, steps: list[int], step: int | None,
+    uses: list[tuple[int, str]],
+) -> str:
+    """What to put in a variable for a value the page minted.
+
+    This is the one that needs explaining. A password is self-evident; an
+    identifier a page invented is not, and both obvious guesses about it are
+    wrong -- it is neither a secret you were issued nor something you have to
+    look up somewhere.
+    """
+    if step is not None and 0 <= step < len(steps):
+        entry = graph.entries[steps[step]]
+        establishes = (
+            f"Step {step + 1} ({entry.method} {entry.path}) is what tells the server "
+            "about it, so it does not need to exist beforehand: any value works, and a "
+            "fresh one simply starts a fresh record."
+        )
+    else:
+        establishes = (
+            "No step in this chain establishes it, so it has to be one the server "
+            "already knows about."
+        )
+    hosts = _listed([host for _, host in uses if host])
+    return _wrap([
+        f'"{name}" is an identifier your own browser generated, {_sent_at(uses)}'
+        f"{' to ' + hosts if hosts else ''}. The server did not issue it, and no "
+        "response in the capture contains it, so there is nothing here for this "
+        "script to re-extract.",
+        establishes,
+        f"Generate one with:  {_shape_hint(value)}",
+        "The captured value is deliberately not written into this script: an "
+        "identifier like this is usually enough on its own to read, and often to "
+        "overwrite, the record it names. To reach the record the capture used, select "
+        f"that request in request-tree and read {name} off it.",
+    ])
+
+
+def input_notes(graph, steps: list[int], bindings: _Bindings) -> list[tuple[str, str]]:
+    """``(variable, explanation)`` for everything the caller has to supply."""
+    # Where each variable is used, so the explanation can point at the actual
+    # requests rather than just the first one. A capture that signs in to two
+    # CAS instances sends the same credentials to both, and saying so is the
+    # difference between a useful note and a confusing one.
+    uses: dict[str, list[tuple[int, str]]] = {}
+    for position, node in enumerate(steps):
+        entry = graph.entries[node]
+        for param in entry.postParams:
+            name = param["name"]
+            if _is_credential(name):
+                uses.setdefault(_env_name(name), []).append((position + 1, entry.host))
+
+    notes: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for position, node in enumerate(steps):
+        for param in graph.entries[node].postParams:
+            name = param["name"]
+            if not _is_credential(name):
+                continue
+            variable = _env_name(name)
+            if variable in seen:
+                continue
+            seen.add(variable)
+            notes.append((variable, _explain_credential(name, uses[variable])))
+
+    for variable, name, value, step in bindings.minted:
+        if variable in seen:
+            continue
+        seen.add(variable)
+        where = [
+            (position + 1, graph.entries[node].host)
+            for position, node in enumerate(steps)
+            if value in (graph.entries[node].url or "")
+            or value in (graph.entries[node].postText or "")
+        ]
+        notes.append((
+            variable,
+            _explain_minted(name, value, graph, steps, step, where or [(1, "")]),
+        ))
+    return notes
+
+
 def credential_vars(graph: DependencyGraph, steps: list[int]) -> list[str]:
     """Environment variables the script needs, in the order they are first used."""
     found: list[str] = []
@@ -527,43 +707,23 @@ def as_curl_script(
             "# ---------------------------------------------------------------------",
         ]
 
-    minted = [variable for variable, _, _ in bindings.minted]
+    minted = [variable for variable, _, _, _ in bindings.minted]
     #: Everything the caller must supply. Nothing in this list has a default, and
     #: the script refuses to start without it.
     inputs = credentials + minted
 
-    if credentials:
-        lines += [
-            "#",
-            "# This chain signs in, so it needs credentials. They are deliberately not",
-            "# baked into the script: the browser scrubbed them on export, so the captured",
-            "# values are placeholders, and where it did not, a password has no business",
-            "# sitting in a file you might share.",
-        ]
-    if minted:
-        lines += [
-            "#",
-            f"# It also needs {len(minted)} value(s) the page minted itself rather than",
-            "# receiving from any response -- a client-side identifier, an idempotency",
-            "# key, a correlation id. These are not written into the script either, and",
-            "# for a sharper reason than convenience: such an identifier is usually a",
-            "# bearer value. Whoever holds it can read, and often overwrite, the record",
-            "# it names, with no password involved. Writing the captured one here would",
-            "# turn this file into a credential, and a file that looks like a harmless",
-            "# script is a bad place for one.",
-            "#",
-            "# Supply any value you like -- the chain establishes it as it runs, so a",
-            "# fresh one starts a fresh record:",
-            "#",
-            f"#     {minted[0]}=\"$(openssl rand -hex 32)\"",
-            "#",
-            "# To reach the record the capture used instead, take that value from the",
-            "# capture itself: select the request in request-tree and read it off.",
-        ]
     if inputs:
         lines += [
             "#",
+            f"# It needs {len(inputs)} value(s) from you, and carries none of them itself.",
+            "# Credentials because the browser scrubbed them on export and a password has",
+            "# no business in a file you might share; identifiers the page minted because",
+            "# one of those is usually enough on its own to read the record it names.",
+            "#",
             f"#     {' '.join(f'{name}=...' for name in inputs)} ./this-script.sh",
+            "#",
+            "# Run it without them and it explains each one and stops, having sent",
+            "# nothing. See the `need` lines below for what goes in each.",
         ]
 
     if dynamic:
@@ -590,13 +750,16 @@ def as_curl_script(
             'echo >&2',
         ]
     if inputs:
-        # Fail before the first request rather than halfway through a login flow,
-        # or -- worse for a minted value -- after a store step has written a
-        # record under an identifier nothing else in the run agrees about.
-        lines.append("")
+        # Checked before the first request rather than halfway through a login
+        # flow, or -- worse for a minted value -- after a store step has written
+        # a record under an identifier nothing else in the run agrees about.
+        notes = dict(input_notes(graph, steps, bindings))
         how = " ".join(f"{name}=..." for name in inputs)
+        lines += ["", f"NEEDED={shlex.quote(how)}", _NEED]
         for variable in inputs:
-            lines.append(f': "${{{variable}:?missing -- rerun as {how} $0}}"')
+            explanation = notes.get(variable, "no explanation available")
+            lines.append(f"need {variable} {shlex.quote(explanation)}")
+        lines.append(_NEED_EPILOGUE)
 
     lines += [_GRAB]
 

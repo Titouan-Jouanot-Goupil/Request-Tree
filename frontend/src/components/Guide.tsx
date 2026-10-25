@@ -1,11 +1,18 @@
 import { useEffect, useState } from "react";
 
-export type GuideSection = "capturing" | "reading" | "exports" | "searching" | "running";
+export type GuideSection =
+  | "capturing"
+  | "reading"
+  | "exports"
+  | "inputs"
+  | "searching"
+  | "running";
 
 const SECTIONS: { id: GuideSection; title: string }[] = [
   { id: "capturing", title: "Capturing a good .har" },
   { id: "reading", title: "Reading the tree" },
   { id: "exports", title: "Exports" },
+  { id: "inputs", title: "Values the script asks for" },
   { id: "searching", title: "Searching" },
   { id: "running", title: "Running it" },
 ];
@@ -58,6 +65,7 @@ export default function Guide({ open, onClose }: Props) {
           {section === "capturing" && <Capturing />}
           {section === "reading" && <Reading />}
           {section === "exports" && <Exports />}
+          {section === "inputs" && <Inputs />}
           {section === "searching" && <Searching />}
           {section === "running" && <Running />}
         </div>
@@ -484,6 +492,104 @@ BASE_PATH=/reverse`}
       <p className="muted">
         Changing the sub-path needs a restart, not a rebuild: the bundle uses relative asset
         URLs and is told where it lives by a tag the server injects.
+      </p>
+    </article>
+  );
+}
+
+function Inputs() {
+  return (
+    <article>
+      <p className="lede">
+        A downloaded script carries no secrets at all. It asks for them when you run it,
+        and refuses to send anything until it has them.
+      </p>
+      <p>
+        Run it with nothing set and it prints every value it needs, with an explanation of
+        each, and stops:
+      </p>
+      <pre className="snippet">
+        {`$ ./request-tree-305.sh
+
+missing: RT_USERNAME
+      the account name you sign in to cas.example.org with
+      -- field "username", sent at step 7.
+      Normally the one you would type into that site yourself.
+
+2 value(s) missing. Supply them on the command line:
+
+    RT_USERNAME=... RT_PASSWORD=... ./request-tree-305.sh
+
+Nothing has been sent yet.`}
+      </pre>
+      <p>
+        All of them are reported at once, so you do not discover the second one on the next
+        run. Each is read from the environment, never from a file, and an empty value counts
+        as missing — otherwise a stray <code>RT_PASSWORD=</code> would send an empty password
+        and the failure would look like the site rejecting you.
+      </p>
+
+      <h3>Credentials</h3>
+      <p>
+        <code>RT_USERNAME</code>, <code>RT_PASSWORD</code>, or whatever the login form on
+        that site happens to call its fields — <code>RT_EMAIL</code>,{" "}
+        <code>RT_J_USERNAME</code>, <code>RT_IDENTIFIANT</code>. The name after{" "}
+        <code>RT_</code> is the field name from the capture, so it matches what the site
+        itself asked for.
+      </p>
+      <p>
+        These are not in the script for two reasons. Browsers scrub password fields when
+        they export a <code>.har</code>, so the captured value is usually a placeholder and
+        would not work anyway; and where a browser does not scrub, a real password has no
+        business sitting in a file you might send to someone.
+      </p>
+
+      <h3>Identifiers the page minted</h3>
+      <p>
+        This is the one worth reading. If the chain contains a{" "}
+        <span className="kind-tag client-value">client-value</span> edge, the script needs a
+        value that <em>no server ever issued</em> — your browser generated it. A client-side
+        session id, an idempotency key, a PKCE verifier, a correlation id.
+      </p>
+      <p>Both obvious guesses about it are wrong:</p>
+      <ul>
+        <li>
+          It is <strong>not a secret you were given</strong>, so there is nowhere to go and
+          look it up.
+        </li>
+        <li>
+          It is <strong>not fixed</strong>. Usually one step of the chain is what tells the
+          server the value exists — a request that stores something under it — so any value
+          works, and a fresh one simply starts a fresh record. The script names that step
+          for you.
+        </li>
+      </ul>
+      <p>
+        So generate one. The script suggests a command that produces the same shape as the
+        captured value, derived from its length and character set:
+      </p>
+      <pre className="snippet">RT_SESSION_ID="$(openssl rand -hex 32)" ./request-tree-30.sh</pre>
+      <p>
+        The captured value is deliberately left out, and not only for tidiness. An
+        identifier like this is usually <strong>enough on its own</strong> to read the
+        record it names, and often to overwrite it — no password involved. Writing it into
+        the script would turn a file that looks harmless into a key to that record, for
+        everyone it is ever shared with.
+      </p>
+      <p className="muted">
+        If you do need the record the capture used — to compare against what the browser
+        saw — select that request in the timeline and read the value off it in the
+        inspector, then pass it in. That is a deliberate step rather than a default.
+      </p>
+
+      <h3>What is <em>not</em> asked for</h3>
+      <p>
+        Everything the chain can work out for itself. Tickets, tokens, CSRF fields and
+        session cookies are re-extracted from the live responses as the script runs, so they
+        are whatever the server just issued rather than the stale ones from the capture —
+        that is what the <code>grab</code> lines do. Values that are neither secret nor
+        re-extractable, such as a return URL passed along the flow, stay inline as captured:
+        asking you to retype a URL would be friction with nothing gained.
       </p>
     </article>
   );
