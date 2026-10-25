@@ -551,35 +551,55 @@ Nothing has been sent yet.`}
         value that <em>no server ever issued</em> — your browser generated it. A client-side
         session id, an idempotency key, a PKCE verifier, a correlation id.
       </p>
-      <p>Both obvious guesses about it are wrong:</p>
-      <ul>
-        <li>
-          It is <strong>not a secret you were given</strong>, so there is nowhere to go and
-          look it up.
-        </li>
-        <li>
-          It is <strong>not fixed</strong>. Usually one step of the chain is what tells the
-          server the value exists — a request that stores something under it — so any value
-          works, and a fresh one simply starts a fresh record. The script names that step
-          for you.
-        </li>
-      </ul>
       <p>
-        So generate one. The script suggests a command that produces the same shape as the
-        captured value, derived from its length and character set:
+        It is <strong>not a secret anyone issued you</strong>, so there is no account page
+        to find it on. It lives in the browser, which is exactly why it never shows up in a
+        response.
+      </p>
+      <h4>Where to find it</h4>
+      <ol>
+        <li>
+          <strong>In this capture.</strong> The script names the step that sends it — select
+          that request in the timeline and read the field off it in the inspector. That is
+          the value the capture itself used, so it reaches the same data.
+        </li>
+        <li>
+          <strong>In your browser.</strong> Sign in to the site, open the developer tools,
+          and look under <em>Storage</em>: local storage, session storage, cookies,
+          IndexedDB. A page that mints a value like this keeps it in one of those.
+        </li>
+        <li>
+          <strong>Generate one — but only if it is random.</strong> See below.
+        </li>
+      </ol>
+      <h4>Derived or random?</h4>
+      <p>
+        Nothing in a <code>.har</code> says which, and it changes the answer completely.
+      </p>
+      <p>
+        Some are <strong>computed from what you type</strong> — a hash of your username and
+        password, say — so the value <em>identifies you</em>. A made-up one is then not a
+        fresh start, it is a different record, and a replay built on it would quietly
+        succeed against data that is not yours.
+      </p>
+      <p>
+        Others are <strong>simply random</strong>. Then one step of the chain is what tells
+        the server the value exists at all — a request that stores something under it — so
+        any value works and a fresh one starts a fresh record. The script names that step,
+        and suggests a command producing the same shape as the captured value, from its
+        length and character set:
       </p>
       <pre className="snippet">RT_SESSION_ID="$(openssl rand -hex 32)" ./request-tree-30.sh</pre>
       <p>
-        The captured value is deliberately left out, and not only for tidiness. An
-        identifier like this is usually <strong>enough on its own</strong> to read the
-        record it names, and often to overwrite it — no password involved. Writing it into
-        the script would turn a file that looks harmless into a key to that record, for
-        everyone it is ever shared with.
+        If you are not sure which kind you have, use the value from the capture or from
+        storage. That is always correct; generating one is only correct for the random kind.
       </p>
-      <p className="muted">
-        If you do need the record the capture used — to compare against what the browser
-        saw — select that request in the timeline and read the value off it in the
-        inspector, then pass it in. That is a deliberate step rather than a default.
+      <p>
+        Either way the captured value is deliberately left out of the script, and not only
+        for tidiness. An identifier like this is usually <strong>enough on its own</strong>{" "}
+        to read the record it names, and often to overwrite it — no password involved.
+        Writing it in would turn a file that looks harmless into a key to that record, for
+        everyone it is ever shared with.
       </p>
 
       <h3>What is <em>not</em> asked for</h3>

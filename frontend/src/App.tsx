@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useIsPhone } from "./useMedia";
 import { api } from "./api";
 import type { GraphView, SearchField, SessionDetail, SessionMeta } from "./types";
 import CriticalPath from "./components/CriticalPath";
@@ -18,6 +19,11 @@ export default function App() {
   const [target, setTarget] = useState<number | null>(null);
   const [view, setView] = useState<GraphView | null>(null);
   const [tab, setTab] = useState<Tab>("chain");
+  // A phone cannot show both panes at once, so it shows one. Selecting a
+  // request moves to the detail side, which is what you were about to do
+  // anyway; the switcher brings the list back.
+  const isPhone = useIsPhone();
+  const [phonePane, setPhonePane] = useState<"list" | "detail">("list");
   // Selections you have visited, so exploring the tree is reversible.
   const [history, setHistory] = useState<number[]>([]);
   const [fields, setFields] = useState<SearchField[]>([]);
@@ -124,6 +130,8 @@ export default function App() {
     const previous = targetRef.current;
     if (previous !== null && previous !== id) setHistory((past) => [...past, previous]);
     setTarget(id);
+    // On a phone, picking a request from the list means you want to look at it.
+    setPhonePane("detail");
   }, []);
 
   const goBack = useCallback(() => {
@@ -241,7 +249,24 @@ export default function App() {
 
       <Guide open={guide} onClose={() => setGuide(null)} />
 
-      <div className="panes">
+      {isPhone && (
+        <nav className="pane-switch" aria-label="Which pane to show">
+          <button
+            className={phonePane === "list" ? "active" : ""}
+            onClick={() => setPhonePane("list")}
+          >
+            Requests <span className="count">{session.entries.length}</span>
+          </button>
+          <button
+            className={phonePane === "detail" ? "active" : ""}
+            onClick={() => setPhonePane("detail")}
+          >
+            {target === null ? "Details" : `#${target}`}
+          </button>
+        </nav>
+      )}
+
+      <div className={`panes${isPhone ? ` phone-${phonePane}` : ""}`}>
         <div className="pane-left">
           <Timeline
             sessionId={meta.id}

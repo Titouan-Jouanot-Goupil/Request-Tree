@@ -168,6 +168,17 @@ Analyse without the UI:
 cd backend && python -m app.analyze_cli ../capture.har --target-match /api/orders
 ```
 
+## On a phone
+
+Below 760px the two-pane layout cannot work — the left pane alone has a 380px
+floor — so the app shows one pane at a time with a switcher, and picking a
+request moves to the detail side. Rows get taller for touch, the waterfall bar
+and size column give way to the URL, the minimap goes, and the guide opens
+full-screen. The breakpoint lives in `frontend/src/useMedia.ts` and
+`styles.css`; the two behavioural parts (the switcher and the row height) read
+it from the hook, because the timeline positions every row itself and the
+windowing maths has to agree with the CSS.
+
 ## Layout
 
 ```

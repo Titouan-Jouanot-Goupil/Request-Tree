@@ -18,9 +18,15 @@ both steps read -- a store and a load that disagree about it fail in a way that
 is very hard to read -- and refuses to supply a value for it at all. An
 identifier like this one is a bearer capability: whoever holds it can read the
 record it names, and often overwrite it, with no password in sight. So the
-script demands it in the environment, and this case generates a fresh one per
-run, which keeps it unattended and leaves nothing behind that would still open a
-record tomorrow.
+script demands it in the environment.
+
+This case supplies a fresh random one, which keeps it unattended and leaves
+nothing behind that would still open a record tomorrow. Note what that means:
+this app derives its session_id from the username and password, so a random one
+names a record belonging to nobody. The store step creates it and the load step
+reads it back, which is precisely the round-trip under test -- but it is not
+reaching the real account, and the case should not be read as though it were.
+20_river_login.py is the one that proves a real sign-in.
 
 Note what this case does *not* claim. The sign-in is in the capture (see
 20_river_login.py) but is not an ancestor of this chain, and that is correct:
@@ -54,11 +60,20 @@ CASE = CaptureCase(
     ),
     replay=ReplayExpectation(
         status=200,
-        # The generated script will not carry the captured identifier -- it is a
-        # bearer value, and a file that looks like a harmless script is a bad
-        # place for one -- so it demands one in the environment. Any value works,
-        # because the store step is what establishes it, and a fresh one per run
-        # leaves nothing behind that would still open the record tomorrow.
+        # The script will not carry the captured identifier -- it is a bearer
+        # value -- so it demands one in the environment, and this supplies a
+        # fresh random one per run.
+        #
+        # Be clear about what that does and does not prove. This app derives its
+        # session_id from the username and password, so a random one names a
+        # record that is nobody's. The store step creates it, the load step
+        # reads it back, and the round-trip and the client-value dependency are
+        # exactly what this case is about -- but it is not reaching the real
+        # account's data, and it must not be read as though it were. The case
+        # that proves a real sign-in is 20_river_login.py.
+        #
+        # The upside of a fresh value is that the run leaves nothing behind that
+        # would still open a record tomorrow.
         inputs=(("RT_SESSION_ID", "random-hex"),),
         shape=(
             is_json(),

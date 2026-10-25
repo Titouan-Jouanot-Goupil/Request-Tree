@@ -643,3 +643,124 @@ pre.body mark.hit { scroll-margin: 60px; }
 
 .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; flex: none; }
 .logo { flex: none; display: block; }
+
+/* ------------------------------------------------------------------- phones
+ *
+ * The desktop layout is two panes side by side, which needs roughly 760px to
+ * be worth anything: the left pane alone has a 380px floor. Below that the
+ * right pane is simply off-screen, so a phone gets one pane at a time and a
+ * switcher, rather than a shrunken version of a layout that does not fit.
+ *
+ * Keep the breakpoint in step with PHONE in src/useMedia.ts, which is what the
+ * two behavioural changes -- the switcher and the taller rows -- key off. */
+
+.pane-switch { display: none; }
+
+@media (max-width: 760px) {
+  .panes { flex-direction: column; }
+  .pane-left,
+  .pane-right {
+    width: 100%;
+    min-width: 0;
+    border-right: none;
+  }
+  /* Only one at a time, chosen by the switcher. Kept mounted rather than
+   * unmounted: the timeline holds scroll position and filter state, and the
+   * tree remeasures from scratch every time it mounts. */
+  .panes.phone-list .pane-right,
+  .panes.phone-detail .pane-left { display: none; }
+
+  .pane-switch {
+    display: flex;
+    flex: none;
+    gap: 6px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+  }
+  .pane-switch button {
+    flex: 1;
+    min-height: 38px;
+    background: none;
+    border: 1px solid transparent;
+    color: var(--text-dim);
+  }
+  .pane-switch button.active {
+    background: var(--bg-sunken);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .pane-switch .count { color: var(--text-faint); font-size: 11px; margin-left: 5px; }
+
+  /* The topbar is a row of controls that cannot share one line at this width.
+   * The session picker gets its own, and the file metadata goes away: it is
+   * reference material, and the Guide covers what it is for. */
+  .topbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
+  /* SessionBar renders a bare <select> into the topbar, so target that. */
+  .topbar > select { order: 10; flex: 1 1 100%; min-width: 0; width: 100%; }
+  .topbar .meta { display: none; }
+  .topbar .spacer { display: none; }
+  .brand { font-size: 14px; }
+
+  /* Touch targets. 38px is the smallest that does not feel like a lottery. */
+  button,
+  .tab,
+  input[type="search"],
+  input[type="text"],
+  select { min-height: 38px; }
+  .tabs { padding: 4px 6px 0; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { white-space: nowrap; }
+  button.link { min-height: 0; }
+
+  .toolbar { padding: 6px; gap: 6px; }
+  .toolbar input[type="search"] { flex: 1 1 100%; }
+  .toolbar select { flex: 1 1 auto; min-width: 0; }
+
+  /* The waterfall bar and the size column are the first things to go: at this
+   * width they cost more than they tell you, and the URL is what you read. */
+  .row { gap: 6px; padding: 0 8px; }
+  .row .bar-track,
+  .row .size { display: none; }
+  .row .idx { width: 28px; }
+  .row .url { font-size: 12px; }
+
+  .chain, .inspector { padding: 10px 10px 24px; }
+  .chain-actions { gap: 6px; }
+  .chain-actions button { flex: 1 1 auto; }
+  .chain-head h2 { font-size: 15px; }
+
+  /* Full-screen, because a dialog with 24px of backdrop around it on a 375px
+   * screen is a dialog you have to scroll inside a window you cannot see. */
+  .modal-backdrop { padding: 0; }
+  .modal {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: none;
+    border-radius: 0;
+  }
+  .modal-head { flex-wrap: wrap; padding: 8px 10px; }
+  .modal-head nav { order: 10; flex: 1 1 100%; overflow-x: auto; flex-wrap: nowrap; }
+  .modal-head nav .tab { white-space: nowrap; }
+  .modal-body { padding: 14px 14px 28px; }
+  .modal-body .snippet { font-size: 11px; }
+
+  .dropzone-wrap { padding: 16px; }
+  .dropzone { padding: 28px 18px; }
+
+  .legend { flex-wrap: wrap; gap: 8px 12px; }
+  .tree-legend { flex-wrap: wrap; row-gap: 4px; }
+
+  /* The minimap costs a quarter of the visible tree on a screen this size, to
+   * show an overview of a graph you can already see most of. The controls stay:
+   * pinch-zoom is fiddly, and "fit view" is the button you actually want. */
+  .tree-minimap { display: none; }
+}
+
+/* A long URL or token must wrap rather than widen the page: one overflowing
+ * string otherwise makes every screen scroll sideways. */
+@media (max-width: 760px) {
+  .snippet, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .url-line, .kv td, .step .where { overflow-wrap: anywhere; }
+}

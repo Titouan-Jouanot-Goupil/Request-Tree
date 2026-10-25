@@ -489,34 +489,53 @@ def _explain_minted(
     """What to put in a variable for a value the page minted.
 
     This is the one that needs explaining. A password is self-evident; an
-    identifier a page invented is not, and both obvious guesses about it are
-    wrong -- it is neither a secret you were issued nor something you have to
-    look up somewhere.
+    identifier a page invented is not, and the obvious guesses about it are
+    wrong in both directions -- it is neither a secret somebody issued you nor
+    necessarily something you can replace with any old value.
+
+    Which of those it is depends on how the page made it, and nothing in a HAR
+    says which. A value hashed from your username and password identifies you,
+    and only the real one reaches your data; a value picked at random identifies
+    nothing until a request stores something under it. So the advice leads with
+    where to find the real one, and offers generating a fresh one second.
     """
+    where_to_find = [
+        f"Where to find it. It is in this capture: select the request at step "
+        f"{uses[0][0]} in request-tree and read {name} off it -- that is the one "
+        "the capture itself used.",
+        "Otherwise your browser has it. Sign in to the site, open the developer "
+        "tools, and look under Storage: local storage, session storage, cookies, "
+        "IndexedDB. A page that mints a value like this keeps it in one of those, "
+        "which is why it never appears in a request you did not already make.",
+    ]
     if step is not None and 0 <= step < len(steps):
         entry = graph.entries[steps[step]]
-        establishes = (
-            f"Step {step + 1} ({entry.method} {entry.path}) is what tells the server "
-            "about it, so it does not need to exist beforehand: any value works, and a "
-            "fresh one simply starts a fresh record."
+        maybe_any = (
+            "Or generate one -- but only if it is random rather than derived. Some "
+            "of these are computed from what you type, a hash of your username and "
+            "password say, and then they identify you: a made-up one would reach a "
+            "record that is not yours. Others are simply random, and then any value "
+            f"works, because step {step + 1} ({entry.method} {entry.path}) is what "
+            "tells the server the value exists at all, so a fresh one starts a "
+            "fresh record.",
+            f"If it is the random kind:  {_shape_hint(value)}",
         )
     else:
-        establishes = (
-            "No step in this chain establishes it, so it has to be one the server "
-            "already knows about."
+        maybe_any = (
+            "No step in this chain establishes it, so a made-up value would name "
+            "nothing: it has to be one the server already knows about.",
         )
     hosts = _listed([host for _, host in uses if host])
     return _wrap([
-        f'"{name}" is an identifier your own browser generated, {_sent_at(uses)}'
-        f"{' to ' + hosts if hosts else ''}. The server did not issue it, and no "
-        "response in the capture contains it, so there is nothing here for this "
-        "script to re-extract.",
-        establishes,
-        f"Generate one with:  {_shape_hint(value)}",
-        "The captured value is deliberately not written into this script: an "
-        "identifier like this is usually enough on its own to read, and often to "
-        "overwrite, the record it names. To reach the record the capture used, select "
-        f"that request in request-tree and read {name} off it.",
+        f'"{name}" is a value your own browser produced, {_sent_at(uses)}'
+        f"{' to ' + hosts if hosts else ''}. No server issued it and no response in "
+        "the capture contains it, so there is nothing here for this script to "
+        "re-extract.",
+        *where_to_find,
+        *maybe_any,
+        "It is deliberately not written into this script: an identifier like this "
+        "is usually enough on its own to read, and often to overwrite, the record "
+        "it names.",
     ])
 
 

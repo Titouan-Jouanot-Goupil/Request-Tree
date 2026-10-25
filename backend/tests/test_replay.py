@@ -705,9 +705,14 @@ def test_a_minted_identifier_is_never_written_into_the_script():
     assert script.count("${RT_SESSION_ID}") == 2
     # The explanation has to say what the value is and why it is not here, or
     # the next reader cannot tell what to supply and just adds the default back.
-    assert "identifier your own browser generated" in script
-    assert "enough on its own to read" in script
-    assert "openssl rand -hex" in script, "no way to produce one is offered"
+    flat = " ".join(script.split())
+    assert "value your own browser produced" in flat
+    assert "enough on its own to read" in flat
+    # Where to get the real one comes first; generating is the conditional case.
+    assert "Where to find it" in flat
+    assert "look under Storage" in flat
+    assert "only if it is random rather than derived" in flat
+    assert "openssl rand -hex" in flat
 
 
 @needs_bash
@@ -947,9 +952,20 @@ def test_an_explanation_names_the_step_that_establishes_a_minted_value():
     steps = sorted(graph.required_set(spine))
     notes = dict(replay.input_notes(graph, steps, replay._Bindings(graph, steps)))
 
-    note = notes["RT_SESSION_ID"]
-    assert "your own browser generated" in note
-    assert "Step 1 (POST /api/store)" in note, note
-    assert "any value works" in note
+    # The explanation is wrapped to stay readable when indented, so match
+    # against it with the line breaks collapsed.
+    note = " ".join(notes["RT_SESSION_ID"].split())
+    assert "value your own browser produced" in note
+    # The real one first: it is in the capture, and in the browser's storage.
+    assert "select the request at step 1 in request-tree" in note, note
+    assert "local storage, session storage, cookies, IndexedDB" in note
+    # Generating one is offered, but only with the condition attached -- a value
+    # hashed from the credentials identifies the user, and a random replacement
+    # would reach a record belonging to nobody.
+    assert "only if it is random rather than derived" in note
+    assert "hash of your username and password" in note
+    assert "step 1 (POST /api/store)" in note, note
     assert "openssl rand -hex" in note
     assert minted not in note, "the explanation leaks the value it is protecting"
+    # And the order matters: where to get the real one, before how to invent one.
+    assert note.index("Where to find it") < note.index("only if it is random")

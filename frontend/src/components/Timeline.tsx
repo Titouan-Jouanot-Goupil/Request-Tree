@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useIsPhone } from "../useMedia";
 import { api } from "../api";
 import type { GraphView, SearchField, SearchMatch, SlimEntry } from "../types";
 import { formatBytes, statusClass } from "../format";
 import Highlight from "./Highlight";
 
+//: Rows are positioned by hand for windowing, so the height lives here rather
+//: than in CSS -- and a phone gets taller ones, because a 26px target is a
+//: miss waiting to happen on a touch screen.
 const ROW_HEIGHT = 26;
+const ROW_HEIGHT_PHONE = 34;
 const OVERSCAN = 12;
 const SEARCH_DEBOUNCE_MS = 220;
 
@@ -51,6 +56,7 @@ export default function Timeline({
   fields,
   onNeedles,
 }: Props) {
+  const rowHeight = useIsPhone() ? ROW_HEIGHT_PHONE : ROW_HEIGHT;
   const [query, setQuery] = useState("");
   const [host, setHost] = useState("");
   const [typeGroup, setTypeGroup] = useState("All types");
@@ -158,12 +164,12 @@ export default function Timeline({
     if (selected === null || !scroller.current) return;
     const position = rows.findIndex((row) => row.id === selected);
     if (position < 0) return;
-    const top = position * ROW_HEIGHT;
+    const top = position * rowHeight;
     const element = scroller.current;
-    if (top < element.scrollTop || top + ROW_HEIGHT > element.scrollTop + element.clientHeight) {
+    if (top < element.scrollTop || top + rowHeight > element.scrollTop + element.clientHeight) {
       element.scrollTo({ top: top - element.clientHeight / 2, behavior: "smooth" });
     }
-  }, [selected, rows]);
+  }, [selected, rows, rowHeight]);
 
   useEffect(() => {
     const element = scroller.current;
@@ -175,8 +181,8 @@ export default function Timeline({
   }, []);
 
   // Windowed rendering: a 10k-entry capture must stay as smooth as a 300-entry one.
-  const first = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const last = Math.min(rows.length, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN);
+  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
+  const last = Math.min(rows.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + OVERSCAN);
   const span = Math.max(durationMs, 1);
 
   return (
@@ -268,7 +274,7 @@ export default function Timeline({
             {searching ? "Searching…" : "No request matches these filters."}
           </div>
         ) : (
-          <div className="timeline-rows" style={{ height: rows.length * ROW_HEIGHT }}>
+          <div className="timeline-rows" style={{ height: rows.length * rowHeight }}>
             {rows.slice(first, last).map((entry, offset) => {
               const index = first + offset;
               const step = spineIndex.get(entry.id);
@@ -286,7 +292,7 @@ export default function Timeline({
                 <div
                   key={entry.id}
                   className={classes.join(" ")}
-                  style={{ top: index * ROW_HEIGHT }}
+                  style={{ top: index * rowHeight, height: rowHeight }}
                   onClick={() => onSelect(entry.id)}
                   title={entry.url}
                 >
