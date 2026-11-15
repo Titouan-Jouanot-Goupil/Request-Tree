@@ -620,9 +620,17 @@ Nothing has been sent yet.`}
         one, because they are the same for everyone.
       </p>
       <p>
-        A value nothing in the capture produced — a fingerprint the page computed from your
-        browser, say — has nothing to re-extract, so it is sent as captured. The script
-        lists those fields at the top, so it never happens silently.
+        The same goes for short ids such as your group number (<code>groupe=…</code>): too
+        short to trace by value, they are read live from the page that names them —{" "}
+        <code>var IdGroupe = …;</code> — and put back only into that parameter.
+      </p>
+      <p>
+        A value nothing in the capture produced — a fingerprint the page computed in your
+        browser, say — has nothing to re-extract, and the captured one is your device's. So
+        it is sent empty unless you supply one (<code>RT_DEVICEFINGERPRINT=…</code>); empty
+        is what a browser with JavaScript off sends. The script lists these at the top. Only
+        a value too long to be an identifier is sent as captured: that is the data the
+        request exists to send.
       </p>
     </article>
   );

@@ -375,3 +375,53 @@ def test_the_new_kind_adds_no_edges_to_the_other_flows(load, find):
             if edge.kind == "client-value"
         ]
         assert found == [], f"{name}: {found}"
+
+
+def _portal_capture(*, page_says: str, request_sends: str = "groupe=843") -> list:
+    """A portal page naming the account's group, then a request sending it."""
+    return [
+        _json_entry("GET", "https://portal.test/Bandeau.aspx", 200,
+                    body=f"<script>{page_says}</script>"),
+        _json_entry("GET", f"https://portal.test/mainMenu.html?{request_sends}", 200,
+                    body="<html>menu</html>"),
+    ]
+
+
+def _query_capture(entries):
+    """Like _capture, but fills queryString from each URL as browsers do."""
+    import urllib.parse as up
+
+    for entry in entries:
+        query = up.urlsplit(entry["request"]["url"]).query
+        entry["request"]["queryString"] = [
+            {"name": k, "value": v} for k, v in up.parse_qsl(query, keep_blank_values=True)
+        ]
+    return _capture(entries)
+
+
+def test_a_short_id_is_traced_by_the_name_the_page_gives_it():
+    """`groupe=843` comes from `var IdGroupe = 843;` -- the account's own group.
+
+    Too short to trace by value, and it matters as much as any token: replaying
+    the captured one asks for somebody else's group.
+    """
+    _, graph = _query_capture(_portal_capture(page_says="var IdGroupe = 843;"))
+    edges = graph.edges_of(1).get(0, [])
+    assert [e.kind for e in edges] == ["token"]
+    assert edges[0].meta["source_name"] == "IdGroupe"
+    assert "843" not in edges[0].why, "the value would leak into script comments"
+
+
+def test_a_short_value_merely_appearing_is_not_a_dependency():
+    """"843" turns up everywhere; only a related name assigning it counts."""
+    for page in ("<p>Room 843, building B</p>", "var pageSize = 843;", "x = 18435;"):
+        _, graph = _query_capture(_portal_capture(page_says=page))
+        assert graph.edges_of(1).get(0, []) == [], page
+
+
+def test_words_are_not_short_ids():
+    """`submit`, `true`, `Accept` are values, not identifiers to trace."""
+    _, graph = _query_capture(_portal_capture(
+        page_says="var proceed = 'submit';", request_sends="proceed=submit",
+    ))
+    assert graph.edges_of(1).get(0, []) == []

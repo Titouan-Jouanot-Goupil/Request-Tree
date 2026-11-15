@@ -1163,3 +1163,114 @@ def test_session_state_is_scrubbed_from_comments_and_labels():
     assert replay._scrub("GET /MesNotes;jsessionid=ABC123") == "GET /MesNotes"
     assert replay._scrub("Referer: https://idp.test/SSO?execution=e1s4") == "Referer: https://idp.test/SSO"
     assert replay._scrub("HTTP 302 Location") == "HTTP 302 Location"
+
+
+def test_a_short_id_is_swapped_only_where_it_is_that_parameters_value():
+    """`groupe=843` becomes the live group; `18435` and `x=843` stay untouched."""
+    import urllib.parse as up
+
+    def entry(url, body=""):
+        return {
+            "startedDateTime": "2026-11-15T10:00:00.000+01:00", "time": 5,
+            "request": {
+                "method": "GET", "url": url, "httpVersion": "HTTP/1.1", "headers": [],
+                "cookies": [], "headersSize": -1, "bodySize": -1,
+                "queryString": [{"name": k, "value": v}
+                                for k, v in up.parse_qsl(up.urlsplit(url).query)],
+            },
+            "response": {
+                "status": 200, "statusText": "", "httpVersion": "HTTP/1.1", "headers": [],
+                "cookies": [], "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    raw = json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [], "entries": [
+        entry("https://portal.test/Bandeau.aspx", "<script>var IdGroupe = 843;</script>"),
+        entry("https://portal.test/menu?groupe=843&room=18435&x=843"),
+    ]}}).encode()
+    script = _script_for(raw, 1)
+
+    assert 'IDGROUPE="$(grab "$WORK/step01" IdGroupe \'\' RT_IDGROUPE)"' in script
+    url = next(line for line in script.splitlines() if line.startswith("URL_02="))
+    assert "groupe=${IDGROUPE}" in url
+    assert "room=18435" in url and "x=843" in url, url
+
+
+@needs_bash
+def test_the_short_id_grab_reads_a_script_assignment(load, tmp_path):
+    """`var IdGroupe = 843;` has no quotes and no `name=` field shape."""
+    value, _ = grab(load, tmp_path, "IdGroupe", "''",
+                    body="<script>var IdGroupe = 777; var other = 1;</script>")
+    assert value == "777"
+    value, _ = grab(load, tmp_path, "CurrentGroupId", "''",
+                    body="Op.CurrentCulture='fr-FR';Op.CurrentGroupId='777';")
+    assert value == "777"
+
+
+def _fingerprint_capture(fingerprint: str) -> bytes:
+    def entry(url, post):
+        return {
+            "startedDateTime": "2026-11-15T10:00:00.000+01:00", "time": 5,
+            "request": {
+                "method": "POST", "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}],
+                "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+                "postData": {"mimeType": "application/x-www-form-urlencoded",
+                             "text": "&".join(f"{k}={v}" for k, v in post),
+                             "params": [{"name": k, "value": v} for k, v in post]},
+            },
+            "response": {
+                "status": 302, "statusText": "", "httpVersion": "HTTP/1.1", "headers": [],
+                "cookies": [], "content": {"size": 0, "mimeType": "text/html", "text": ""},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [],
+        "entries": [entry("https://cas.test/login", [
+            ("username", "someone"), ("password", "x"), ("_eventId", "submit"),
+            ("deviceFingerprint", fingerprint)])]}}).encode()
+
+
+def test_an_untraced_device_value_is_sent_empty_unless_supplied():
+    """A fingerprint the page computed belongs to the capturing browser.
+
+    Nothing in the capture produced it, so there is nothing to re-extract; the
+    captured one is somebody's device. Empty is what a browser with JavaScript
+    off sends; anyone who needs it can still supply one.
+    """
+    fingerprint = "4233726908"
+    script = _script_for(_fingerprint_capture(fingerprint), 0)
+    assert fingerprint not in script
+    assert '"deviceFingerprint=${RT_DEVICEFINGERPRINT:-}"' in script
+    header = script.split("set -uo pipefail")[0]
+    assert "RT_DEVICEFINGERPRINT" in header and 'body "deviceFingerprint"' in header
+    # Optional, so it never blocks a run the way a required input does.
+    assert "need RT_DEVICEFINGERPRINT" not in script
+
+
+@needs_bash
+def test_an_optional_value_is_used_when_supplied_and_empty_otherwise(tmp_path):
+    """Under `set -u`, an unset optional value must not abort the script."""
+    script = _script_for(_fingerprint_capture("4233726908"), 0)
+    line = next(l for l in script.splitlines() if "deviceFingerprint=" in l and "--data" in l)
+    flag = line.strip().rstrip("\\").strip()
+    probe = tmp_path / "probe.sh"
+    probe.write_text(f"set -u\nprintf '[%s]' {flag.split(' ', 1)[1]}\n")
+    env = {k: v for k, v in os.environ.items() if k != "RT_DEVICEFINGERPRINT"}
+    unset = subprocess.run([BASH, str(probe)], capture_output=True, text=True, env=env)
+    assert unset.returncode == 0 and unset.stdout == "[deviceFingerprint=]", unset.stderr
+    given = subprocess.run([BASH, str(probe)], capture_output=True, text=True,
+                           env={**env, "RT_DEVICEFINGERPRINT": "mine"})
+    assert given.stdout == "[deviceFingerprint=mine]"
+
+
+def test_a_long_untraced_value_is_payload_and_still_sent():
+    """24 KB of ciphertext is what the request is for, not an identifier."""
+    blob = "A1b2C3d4" * 3000
+    script = _script_for(_fingerprint_capture(blob), 0)
+    assert blob in script
+    assert "RT_DEVICEFINGERPRINT" not in script
+    assert 'body "deviceFingerprint"' in script.split("set -uo pipefail")[0]

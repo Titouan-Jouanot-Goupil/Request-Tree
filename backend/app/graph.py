@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from . import har
 from .config import TOKEN_LOOKBACK
-from .provenance import ResponseIndex, token_candidates
+from .provenance import ResponseIndex, consumed_values, is_token_like, token_candidates
 
 #: Edge weights. Lower means a stronger claim that the dependency is mandatory.
 WEIGHTS = {
@@ -65,6 +65,35 @@ ROLE_BY_KIND = {
     "referer": "navigation",
     "body-link": "navigation",
 }
+
+#: An identifier too short for the token scan: 2 to 9 characters, at least one
+#: digit -- `843`, `A12`, `2024`. Words like `submit` or `true` are not ids.
+_SHORT_ID = re.compile(r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{2,9}")
+
+
+#: `name =`, `name:`, `"name":`, with an optional opening quote, ending right
+#: where the value starts.
+_ASSIGNED = re.compile(r"([A-Za-z_]\w*)[\"']?\s*[:=]\s*[\"']?$")
+#: A short value can occur thousands of times in a minified script; the
+#: assignment that names it is never that far in.
+_MAX_OCCURRENCES = 500
+
+
+def _related_names(a: str, b: str) -> bool:
+    """Do two field names share a stem of at least four letters?
+
+    `groupe` and `IdGroupe`, `groupId` and `CurrentGroupId`. Four letters is the
+    shortest stem that is still a word rather than an accident.
+    """
+    a = re.sub(r"[^a-z]", "", a.lower())
+    b = re.sub(r"[^a-z]", "", b.lower())
+    if len(a) < 4 or len(b) < 4:
+        return False
+    for size in range(min(len(a), len(b)), 3, -1):
+        if any(a[k : k + size] in b for k in range(len(a) - size + 1)):
+            return True
+    return False
+
 
 _FORM_ACTION = re.compile(r"<form[^>]+action=[\"']?([^\"'>\s]+)", re.I)
 _REDIRECT_LOOKBACK = 15
@@ -128,6 +157,7 @@ class DependencyGraph:
             # Values no response produced are handed on to the next pass: either
             # they came from outside the capture, or the client minted them.
             self._edge_client_value(i, entry, self._edge_tokens(i, entry))
+            self._edge_short_ids(i, entry)
             self._edge_form_post(i, entry)
             self._edge_referer(i, entry)
             # Only as a fallback: if nothing else explains this request, look for
@@ -241,6 +271,75 @@ class DependencyGraph:
                     "source": "client",
                 },
             )
+
+    def _edge_short_ids(self, i: int, entry: har.Entry) -> None:
+        """A short identifier, traced to the response that named it.
+
+        An account number or a group -- `groupe=843` -- is far too short to trace
+        by value: "843" turns up in a hundred responses by coincidence, which is
+        why the token scan ignores anything that short. But it matters as much as
+        any token. It belongs to one account, and a replay that sends the captured
+        one asks for someone else's data.
+
+        So it is traced by name instead: the nearest earlier response that
+        *assigns* exactly this value to a name sharing a stem with the parameter's
+        own -- `var IdGroupe = 843;` for `groupe`, `CurrentGroupId='843'` for
+        `groupId`. A value merely appearing is not enough; a value given a related
+        name is a statement about what it is.
+        """
+        for location, name, value in consumed_values(entry):
+            if (
+                location not in ("query", "body")
+                or not _SHORT_ID.fullmatch(value or "")
+                or is_token_like(value)
+                or CREDENTIAL_PARAM.search(name or "")
+                or IDENTITY_PARAM.search(name or "")
+            ):
+                continue
+            for j in range(i - 1, max(-1, i - TOKEN_LOOKBACK - 1), -1):
+                source = self._named_assignment(j, name, value)
+                if source:
+                    self._add(
+                        i,
+                        j,
+                        "token",
+                        f'{location} "{name}" from response body, where it is named "{source}"',
+                        {
+                            "location": location,
+                            "name": name,
+                            "value": value,
+                            "raw": value,
+                            "source": "body",
+                            "source_name": source,
+                        },
+                    )
+                    break
+
+    def _named_assignment(self, j: int, name: str, value: str) -> str | None:
+        """The name response ``j`` gives ``value``, if it is related to ``name``.
+
+        Jumps from one occurrence of the value to the next and looks only at the
+        few characters in front of each. A regex scanning the whole body for
+        `name = value` would try a match at every position of every multi-megabyte
+        script in the capture, for every short id in every request: on a real
+        482-request capture that took analysis from under two seconds to fifty.
+        """
+        body = self.index.bodies_unescaped[j]
+        if not body:
+            return None
+        start, seen = 0, 0
+        while seen < _MAX_OCCURRENCES:
+            at = body.find(value, start)
+            if at < 0:
+                return None
+            start, seen = at + 1, seen + 1
+            follows = body[at + len(value) : at + len(value) + 1]
+            if follows and (follows.isalnum() or follows in "_."):
+                continue  # "843" inside "8431"
+            match = _ASSIGNED.search(body, max(0, at - 64), at)
+            if match and _related_names(match.group(1), name):
+                return match.group(1)
+        return None
 
     def _edge_form_post(self, i: int, entry: har.Entry) -> None:
         if entry.method != "POST":

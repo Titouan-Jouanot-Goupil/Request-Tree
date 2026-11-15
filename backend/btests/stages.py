@@ -50,9 +50,10 @@ _CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
 _REQUIRED_VAR = re.compile(r"^need (RT_[A-Z0-9_]+)", re.M)
 #: What the script prints for each input it needs and was not given.
 _MISSING_INPUT = re.compile(r"^missing: (RT_[A-Z0-9_]+)", re.M)
-#: `${RT_X:-default}` -- the script carrying a value it should be given. There
-#: should never be one of these; the check below is what keeps it that way.
-_OPTIONAL_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):-")
+#: `${RT_X:-captured}` -- the script carrying a value it should be given. There
+#: should never be one of these; the check below is what keeps it that way. An
+#: empty default, `${RT_X:-}`, carries nothing and is how optional values read.
+_OPTIONAL_VAR = re.compile(r"\$\{(RT_[A-Z0-9_]+):-[^}]")
 
 
 # ---------------------------------------------------------------- helpers

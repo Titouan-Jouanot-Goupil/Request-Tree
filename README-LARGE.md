@@ -302,9 +302,16 @@ as a fallback or in a comment.
   place, and names the variable (`RT_TICKET` here) to supply one by hand. Only
   fixed values — a URL, a name the site chose such as `SAMLv2ProviderConfiguration`
   — fall back to the captured one, since they are the same for everyone.
-- **What can't be traced is declared.** A value nothing in the capture produced
-  (a browser fingerprint computed by the page, say) is sent as captured, and the
-  script's header lists those fields so it never happens silently.
+- **Short ids are read live too.** An account or group number like `groupe=843`
+  is too short to trace by value, so it is traced by name: to the earlier
+  response that assigns it (`var IdGroupe = 843;`). The script reads it from
+  there and puts it back only into that parameter.
+- **What nothing produced is not replayed.** A value no response in the capture
+  holds — a fingerprint the page computed in your browser, say — is sent empty
+  unless you supply it (`RT_DEVICEFINGERPRINT=...`); empty is what a browser
+  with JavaScript off sends. The header lists these. Only a value too long to
+  be an identifier (over 256 characters) is sent as captured: that is the data
+  the request exists to send, and the header says so.
 
 The script runs the chain **and the requests it depends on**: a step often spends
 a token minted by a request that isn't itself a step. Each step checks its status
@@ -378,6 +385,11 @@ Values are traced from query strings (read from the URL when an exporter omits
 `queryString`), URL fragments (OAuth implicit flows), form and JSON request
 bodies, and the `Authorization` / `X-CSRF-Token` / `X-Api-Key` family of headers.
 Credentials are never treated as `client-value`.
+
+Short identifiers (2–9 characters with a digit, like a group number) are too
+generic to trace by value, so a `token` edge is drawn for them only to an
+earlier response that assigns exactly that value to a related name — one
+sharing a stem of four letters or more (`groupe` ← `var IdGroupe = 843;`).
 
 Covered by fixtures for five unrelated topologies — CAS/SAML, OAuth2 + PKCE with
 a JWT bearer and no cookies, form login with CSRF and a session cookie, no auth

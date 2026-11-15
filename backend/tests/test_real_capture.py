@@ -227,6 +227,12 @@ def _session_bound_values(graph, steps) -> set[str]:
                 value = header["value"].split(";")[0].partition("=")[2]
                 if len(value) >= 8:
                     found.add(value[:40])
+        # Short ids the engine traced by name -- an account's group number. Too
+        # short for the token scan, which is exactly how one slipped through once.
+        for edges in graph.edges_of(node).values():
+            for edge in edges:
+                if edge.meta and edge.meta.get("source_name"):
+                    found.add(edge.meta["value"])
     return found
 
 
@@ -290,7 +296,7 @@ def test_no_session_bound_value_from_the_capture_reaches_the_script(host, path):
     leaked = []
     for value in _session_bound_values(graph, steps):
         for line in script.splitlines():
-            if not regex.search(r"(?<![A-Za-z0-9])" + regex.escape(value), line):
+            if not regex.search(r"(?<![A-Za-z0-9])" + regex.escape(value) + r"(?![A-Za-z0-9])", line):
                 continue
             # Declared openly in the header is the one honest way left to send
             # a value nothing in the capture produced.

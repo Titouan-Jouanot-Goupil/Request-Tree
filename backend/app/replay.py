@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shlex
 import textwrap
+import urllib.parse
 
 from . import har
 from .graph import CREDENTIAL_PARAM, IDENTITY_PARAM, DependencyGraph
@@ -34,6 +35,11 @@ _KEEP = {
 #: Values shorter than this are too generic to substitute safely -- replacing a
 #: three-character string everywhere it appears would corrupt unrelated text.
 _MIN_SUBSTITUTION = 8
+
+#: The longest value still treated as an identifier. A session id, a device
+#: fingerprint, an API key: all far shorter. Anything longer that nothing in the
+#: capture produced is payload -- the data the request exists to send.
+_MAX_IDENTIFIER = 256
 
 _SHELL_UNSAFE = re.compile(r'(["\\`$])')
 
@@ -62,7 +68,15 @@ def _is_fixed_value(value: str) -> bool:
     for a session value costs a warning; the reverse ships somebody's session.
     """
     if _PUBLIC_SHAPE.match(value):
-        return True
+        # A URL names a public endpoint -- but its query can carry exactly the
+        # things this test exists to catch: `?conversation=e1s2`, `?groupe=843`,
+        # `;jsessionid=...`. So it is fixed only if everything riding on it is.
+        split = urllib.parse.urlsplit(value)
+        riders = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+        riders += [
+            tuple(part.partition("=")[::2]) for part in split.path.split(";")[1:]
+        ]
+        return all(not rider or _is_fixed_value(rider) for _, rider in riders)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
         return False
     chunks = _CHUNK.findall(value)
@@ -155,9 +169,18 @@ class _Bindings:
         # itself, which no response can be asked for. The step is the one that
         # first sends it, and so the one that tells the server it exists.
         self.minted: list[tuple[str, str, str, int | None]] = []
+        # [(parameter name, value, variable, available after)] -- short ids,
+        # swapped only where they are the value of that parameter. Plain text
+        # substitution would also rewrite the `843` inside a `18435`.
+        self.scoped: list[tuple[str, str, str, int]] = []
+        # [(variable, name, location, step)] -- values nothing in the capture
+        # produced and that look tied to a session or a device. Not sent as
+        # captured: empty unless the caller supplies one.
+        self.untraced: list[tuple[str, str, str, int]] = []
 
         taken: set[str] = set()
         seen_values: set[str] = set()
+        named: dict[tuple[int, str], str] = {}
 
         for node in spine:
             step = self.position[node]
@@ -168,6 +191,23 @@ class _Bindings:
                     value = edge.meta.get("value") or ""
                     raw = edge.meta.get("raw") or ""
                     name = edge.meta.get("name") or "value"
+
+                    source_name = edge.meta.get("source_name")
+                    if edge.kind == "token" and source_name and parent in self.position:
+                        # A short id: read it live under the name the producing
+                        # page gives it, and put it back only into this parameter.
+                        key = (self.position[parent], source_name)
+                        variable = named.get(key)
+                        if variable is None:
+                            variable = named[key] = _var_name(source_name, taken)
+                            self.extractions.setdefault(self.position[parent], []).append(
+                                (variable, source_name, "body", value)
+                            )
+                        entry = (name, value, variable, self.position[parent])
+                        if entry not in self.scoped:
+                            self.scoped.append(entry)
+                        continue
+
                     if len(value) < _MIN_SUBSTITUTION or value in seen_values:
                         continue
 
@@ -217,6 +257,52 @@ class _Bindings:
                         if len(literal) >= _MIN_SUBSTITUTION:
                             self.substitutions[literal] = (variable, available_after)
 
+    def note_untraced(self, graph: DependencyGraph, spine: list[int]) -> None:
+        """Find the values nothing produced, and stop sending them as captured.
+
+        A device fingerprint the login page computed, a key baked into a script:
+        no response in the capture holds them, so there is nothing to re-extract,
+        and the captured one is the capturing person's. Each becomes an optional
+        variable, empty unless supplied -- for a fingerprint, empty is what a
+        browser with JavaScript turned off sends.
+        """
+        taken = {variable for variable, _ in self.substitutions.values()}
+        for step, node in enumerate(spine):
+            for location, name, value, raw in token_candidates(graph.entries[node]):
+                if _is_credential(name) or _is_fixed_value(value):
+                    continue
+                if value in self.substitutions or raw in self.substitutions:
+                    continue
+                if len(value) < _MIN_SUBSTITUTION:
+                    continue
+                if len(raw or value) > _MAX_IDENTIFIER:
+                    # Too long to be an identifier: this is what the request
+                    # exists to send -- a document, a ciphertext -- and blanking
+                    # it would replay a different request altogether. It stays,
+                    # and the header says so.
+                    continue
+                variable = _unique_env_name(name, taken)
+                for literal in (raw, value):
+                    if len(literal) >= _MIN_SUBSTITUTION:
+                        self.substitutions[literal] = (f"{variable}:-", -1)
+                self.untraced.append((variable, name, location, step))
+
+    def _scope(self, text: str, position: int | None) -> tuple[str, dict[str, str]]:
+        """Mark short ids where they are a parameter's value, and only there."""
+        extra: dict[str, str] = {}
+        for index, (name, value, variable, available_after) in enumerate(self.scoped):
+            if position is not None and available_after >= position:
+                continue
+            sentinel = f"\x00{index}\x00"
+            for pattern in (
+                rf"((?:^|(?<=[?&;\s\"']))" + re.escape(name) + r"=)" + re.escape(value) + r"(?![\w.])",
+                r'("' + re.escape(name) + r'"\s*:\s*"?)' + re.escape(value) + r"(?![\w.])",
+            ):
+                text, count = re.subn(pattern, lambda m: m.group(1) + sentinel, text)
+                if count:
+                    extra[sentinel] = variable
+        return text, extra
+
     def interpolate(
         self,
         text: str,
@@ -238,11 +324,13 @@ class _Bindings:
         """
         if not text:
             return "''"
+        text, scoped = self._scope(text, position)
         table = {
             literal: variable
             for literal, (variable, available_after) in self.substitutions.items()
             if position is None or available_after < position
         }
+        table.update(scoped)
         table.update(extra or {})
         literals = sorted(table, key=len, reverse=True)
         pieces: list[tuple[str, bool]] = []  # (text, is_variable)
@@ -423,7 +511,7 @@ grab() {
   local prefix="$1" name="$2" fallback="$3" override="${4:-}" value="" named=0
   for file in "${prefix}.headers" "${prefix}.body"; do
     [ -s "$file" ] || continue
-    grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]" \
+    grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]|(^|[^A-Za-z0-9_])${name}[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_.-]" \
       "$file" 2>/dev/null && named=1
     value=$(sed -n "s/.*[?&]${name}=\([^&\"'[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
@@ -431,6 +519,8 @@ grab() {
     [ -n "$value" ] || value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     # An unquoted key: every JavaScript object literal, and JSON written by hand.
     [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    # A script assignment, quoted or not: `var IdGroupe = <id>;`.
+    [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
     if [ -n "$value" ]; then break; fi
   done
   if [ -n "$value" ]; then
@@ -847,10 +937,10 @@ def _note_values_sent_as_captured(script: str, graph, steps: list[int]) -> str:
         return script
     note = [
         "#",
-        f"# {len(found)} value(s) look tied to a session or a device but are sent as",
-        "# captured: nothing in the capture produced them, so there is nothing to",
-        "# re-extract. If one is specific to the account or browser that made the",
-        "# capture, the step sending it may not work for anyone else:",
+        f"# {len(found)} value(s) are sent as captured: nothing in the capture produced",
+        "# them, and they are too long to be an identifier -- the data the request",
+        "# exists to send, most likely. If one turns out to be specific to the",
+        "# account that made the capture, the step sending it will carry that data:",
         "#",
         *(f"#     {item}" for item in found[:12]),
     ]
@@ -875,6 +965,7 @@ def as_curl_script(
     """
     chain_set = set(chain if chain is not None else steps)
     bindings = _Bindings(graph, steps)
+    bindings.note_untraced(graph, steps)
     dynamic = sum(len(v) for v in bindings.extractions.values())
 
     on_steps = set(steps)
@@ -932,6 +1023,25 @@ def as_curl_script(
             "#",
             "# Run it without them and it explains each one and stops, having sent",
             "# nothing. See the `need` lines below for what goes in each.",
+        ]
+
+    if bindings.untraced:
+        width = max(len(variable) for variable, _, _, _ in bindings.untraced)
+        lines += [
+            "#",
+            f"# {len(bindings.untraced)} value(s) were computed by the page in the capturing",
+            "# browser -- nothing in the capture produced them -- so they are not sent",
+            "# as captured either. Each is empty unless you supply it:",
+            "#",
+            *(
+                f'#     {variable.ljust(width)}   step {step + 1}, {location} "{name}"'
+                for variable, name, location, step in bindings.untraced
+            ),
+            "#",
+            "# Empty is what a browser with JavaScript turned off sends, which most sites",
+            "# accept. If the step sending one fails, supply your own: it is in the",
+            "# capture (select that request in request-tree), or in the page's form in",
+            "# your browser's developer tools.",
         ]
 
     if dynamic:
