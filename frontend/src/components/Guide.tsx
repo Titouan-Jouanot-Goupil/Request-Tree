@@ -607,9 +607,22 @@ Nothing has been sent yet.`}
         Everything the chain can work out for itself. Tickets, tokens, CSRF fields and
         session cookies are re-extracted from the live responses as the script runs, so they
         are whatever the server just issued rather than the stale ones from the capture —
-        that is what the <code>grab</code> lines do. Values that are neither secret nor
-        re-extractable, such as a return URL passed along the flow, stay inline as captured:
-        asking you to retype a URL would be friction with nothing gained.
+        that is what the <code>grab</code> lines do. Redirects are followed live too, so a{" "}
+        <code>;jsessionid=…</code> or a flow id in a URL is the one the server issued this
+        time, not yours from the capture.
+      </p>
+      <p>
+        A script made from your capture is meant to work for someone else, and next month.
+        So nothing tied to your session is written into it — not even as a fallback. If a
+        token cannot be read from a live response, the script says so, sends nothing in its
+        place, and names the variable to supply one by hand (e.g. <code>RT_CSRF_TOKEN</code>
+        ). Only fixed values — a URL, or a name the site chose — fall back to the captured
+        one, because they are the same for everyone.
+      </p>
+      <p>
+        A value nothing in the capture produced — a fingerprint the page computed from your
+        browser, say — has nothing to re-extract, so it is sent as captured. The script
+        lists those fields at the top, so it never happens silently.
       </p>
     </article>
   );

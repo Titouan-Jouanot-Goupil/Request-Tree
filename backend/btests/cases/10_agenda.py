@@ -130,24 +130,29 @@ CASE = CaptureCase(
                 "auth",
                 "built in JavaScript: the page writes "
                 "\"'?auth=' + providerName\", so the value only exists once a "
-                "browser runs that line. A constant provider name, not a secret.",
+                "browser runs that line. A fixed provider name, so the captured "
+                "one is still sent.",
             ),
             (
                 "entityId",
                 "not really a dependency: this is the service provider's entity "
                 "id, which is the site's own base URL, and the engine matched it "
-                "where the portal page happens to link to it. Constant.",
+                "where the portal page happens to link to it. A URL, so the "
+                "captured one is still sent.",
             ),
             (
                 "sessionIdentification_Portail",
                 "the live bridge page renders fewer fields than it did when the "
-                "capture was taken -- portal state this chain does not build. A "
-                "group and application identifier, which the server accepts.",
+                "capture was taken. The captured value is no longer sent: it "
+                "carries the capturing account's group (843), so it would only "
+                "have worked for that account. If the step after it fails, this "
+                "is why -- RT_SESSIONIDENTIFICATION_PORTAIL supplies one.",
             ),
             (
                 "sessionIdentification_118",
-                "same as sessionIdentification_Portail: an application "
-                "identifier the live bridge page no longer prints.",
+                "same as sessionIdentification_Portail: an account-specific "
+                "identifier the live bridge page no longer prints, and no longer "
+                "replayed from the capture.",
             ),
         ),
     ),

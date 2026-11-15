@@ -281,20 +281,35 @@ be a real bug.
 ## Replay scripts
 
 **Copy as curl script** / **Download .sh** emits the chain as ordered `curl`
-calls sharing a cookie jar. Values an earlier step produces are **re-extracted
-from the live response** and passed on in shell variables, so a ticket or a CSRF
-token is whatever the server just issued:
+calls sharing a cookie jar. A script made from your capture is meant to work for
+someone else, and next month: **nothing tied to the capturing session is written
+into it** — no session id, flow id, ticket, CSRF token or SAML message, not even
+as a fallback or in a comment.
 
-```bash
-TICKET="$(grab "$WORK/step01" ticket ST-414-…)"
-curl … "https://idp.example/Authn/External?ticket=${TICKET}"
-```
+- **Redirects are followed live.** A step the browser reached through a redirect
+  goes wherever the live response's `Location` says, so a `;jsessionid=…` or a
+  flow id like `?execution=…` is the one this server issued this time. A form
+  posting back to its own page, and a `Referer` naming an earlier page, reuse the
+  URL that earlier step really went to.
+- **Values are re-extracted** from the live responses into shell variables:
+
+  ```bash
+  TICKET="$(grab "$WORK/step07" ticket '' RT_TICKET)"
+  ```
+
+  The empty argument is the fallback: a session-bound value has none. If one
+  can't be read from the live response, the script says so, sends nothing in its
+  place, and names the variable (`RT_TICKET` here) to supply one by hand. Only
+  fixed values — a URL, a name the site chose such as `SAMLv2ProviderConfiguration`
+  — fall back to the captured one, since they are the same for everyone.
+- **What can't be traced is declared.** A value nothing in the capture produced
+  (a browser fingerprint computed by the page, say) is sent as captured, and the
+  script's header lists those fields so it never happens silently.
 
 The script runs the chain **and the requests it depends on**: a step often spends
 a token minted by a request that isn't itself a step. Each step checks its status
 against the captured one and reports divergence where it happens. A variable is
-only used from the step after the one that sets it; earlier steps keep the
-captured value.
+only used from the step after the one that sets it.
 
 ### Values the script asks for
 

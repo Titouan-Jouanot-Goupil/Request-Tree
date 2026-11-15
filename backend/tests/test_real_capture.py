@@ -198,3 +198,105 @@ def test_the_generated_script_never_reads_a_variable_before_setting_it(real):
         if found:
             broken.append((other, found[:2]))
     assert broken == [], broken
+
+
+def _session_bound_values(graph, steps) -> set[str]:
+    """Every value in these steps that belongs to the capturing session.
+
+    Request values the engine considers distinctive, minus credentials (handled
+    separately) and minus fixed names; plus what responses handed out -- Set-Cookie
+    values and the query or matrix parameters of a redirect Location.
+    """
+    import re as regex
+
+    from app.provenance import token_candidates
+
+    found: set[str] = set()
+    for node in steps:
+        entry = graph.entries[node]
+        for _, name, value, _ in token_candidates(entry):
+            if not replay._is_credential(name) and not replay._is_fixed_value(value):
+                found.add(value[:40])
+        for header in entry.respHeaders:
+            name = header["name"].lower()
+            if name == "location":
+                for value in regex.findall(r"[;?&][A-Za-z_]+=([^&;#]+)", header["value"]):
+                    if len(value) >= 4 and not replay._is_fixed_value(value):
+                        found.add(value[:40])
+            elif name == "set-cookie":
+                value = header["value"].split(";")[0].partition("=")[2]
+                if len(value) >= 8:
+                    found.add(value[:40])
+    return found
+
+
+def _declared_as_captured(script: str) -> set[str]:
+    """Fields the script's header owns up to sending as captured."""
+    import re as regex
+
+    return set(regex.findall(r'^#\s+step \d+: \w+ "([^"]+)"', script, regex.M))
+
+
+def _capture_requesting(host: str, path_prefix: str):
+    """The capture that actually *requested* this page, parsed.
+
+    Not a byte search: a capture that merely mentions a host -- in a menu, in a
+    redirect it never followed -- is not a capture of that workflow.
+    """
+    from conftest import real_captures
+
+    needle = host.encode()
+    for capture in real_captures():
+        raw = capture.read_bytes()
+        if needle not in raw:
+            continue
+        entries, _ = har.parse(raw)
+        for index, entry in enumerate(entries):
+            if (entry.host == host and entry.path.startswith(path_prefix)
+                    and entry.method == "GET" and entry.status == 200):
+                hits = [
+                    i for i, e in enumerate(entries)
+                    if e.host == host and e.path.startswith(path_prefix)
+                    and e.method == "GET" and e.status == 200
+                ]
+                raw_entries = json.loads(raw.decode("utf-8-sig", "replace"))["log"]["entries"]
+                return entries, DependencyGraph(entries, raw_entries), hits[-1]
+    return None
+
+
+@pytest.mark.parametrize("host, path", [
+    ("si-etudiants.imtbs-tsp.eu", "/Eplug/Agenda/Agenda.asp"),
+    ("tomcatprod9.imtbs-tsp.eu", "/dossier-pedagogique/MesNotes"),
+])
+def test_no_session_bound_value_from_the_capture_reaches_the_script(host, path):
+    """A script must work for someone else, and next month.
+
+    Found on a real capture: a `;jsessionid=` in a redirect target, Spring
+    Webflow flow ids in URLs and Referers, and tickets, CSRF tokens and a signed
+    SAML assertion sitting in fallbacks. Every one of those worked once, for the
+    person who made the capture.
+    """
+    import re as regex
+
+    found = _capture_requesting(host, path)
+    if found is None:
+        pytest.skip(f"no capture in captures/ requests {host}{path}")
+    entries, graph, target = found
+    spine, _ = graph.spine(target)
+    steps = sorted(graph.required_set(spine))
+    script = replay.as_curl_script(graph, steps, target, chain=spine)
+
+    declared = _declared_as_captured(script)
+    leaked = []
+    for value in _session_bound_values(graph, steps):
+        for line in script.splitlines():
+            if not regex.search(r"(?<![A-Za-z0-9])" + regex.escape(value), line):
+                continue
+            # Declared openly in the header is the one honest way left to send
+            # a value nothing in the capture produced.
+            field = regex.search(r'([\w.-]+)=' + regex.escape(value), line)
+            if field and field.group(1) in declared:
+                continue
+            leaked.append(f"{value[:24]}… in: {line.strip()[:70]}")
+            break
+    assert leaked == [], "\n".join(leaked)

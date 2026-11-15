@@ -969,3 +969,197 @@ def test_an_explanation_names_the_step_that_establishes_a_minted_value():
     assert minted not in note, "the explanation leaks the value it is protecting"
     # And the order matters: where to get the real one, before how to invent one.
     assert note.index("Where to find it") < note.index("only if it is random")
+
+
+# ------------------------------------------- nothing tied to the capture's session
+
+
+CAPTURED_JSESSIONID = "219F374EF636BDB8F27A1F8D7C949191"
+
+
+def _session_capture(base: str) -> bytes:
+    """A Tomcat-style hop: a redirect to a URL carrying a fresh jsessionid.
+
+    The browser followed it, so the capture records the target URL with the
+    session id baked into its path -- which is exactly what a replay must not
+    repeat: it was issued to the person who made the capture, once.
+    """
+    def entry(url, status, *, location=None, set_cookie=None, body="", referer=None):
+        headers = []
+        if location:
+            headers.append({"name": "Location", "value": location})
+        if set_cookie:
+            headers.append({"name": "Set-Cookie", "value": set_cookie})
+        return {
+            "startedDateTime": "2026-11-15T10:00:00.000+01:00", "time": 5,
+            "request": {
+                "method": "GET", "url": url, "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Referer", "value": referer}] if referer else [],
+                "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+            },
+            "response": {
+                "status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": headers, "cookies": [],
+                "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                "redirectURL": location or "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    target = f"{base}/notes;jsessionid={CAPTURED_JSESSIONID}"
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [],
+        "entries": [
+            entry(f"{base}/start", 302, location=target,
+                  set_cookie=f"JSESSIONID={CAPTURED_JSESSIONID}; Path=/"),
+            entry(target, 200, body="<html>your marks</html>", referer=f"{base}/start"),
+        ]}}).encode()
+
+
+def _script_for(raw: bytes, target: int) -> str:
+    entries, _ = har.parse(raw)
+    graph = DependencyGraph(entries, json.loads(raw)["log"]["entries"])
+    spine, _ = graph.spine(target)
+    return replay.as_curl_script(graph, sorted(graph.required_set(spine)), target, chain=spine)
+
+
+def test_a_session_id_in_a_redirect_target_is_never_written_into_the_script():
+    """`;jsessionid=...` in a URL is a session the server issued to one person.
+
+    The browser reached that URL by following a redirect, so the replay follows
+    the live redirect too, and the captured id appears nowhere -- not in a
+    request, not in a `check` label, not in a comment.
+    """
+    script = _script_for(_session_capture("https://notes.test"), 1)
+    assert CAPTURED_JSESSIONID not in script
+    assert 'URL_02="$(location "$WORK/step01" "$URL_01")"' in script
+    assert "check 02 200 'GET /notes'" in script
+
+
+def test_a_referer_naming_an_earlier_step_repeats_where_that_step_really_went():
+    """The captured Referer carries the earlier page's flow id along with it."""
+    script = _script_for(_session_capture("https://notes.test"), 1)
+    assert '-H "Referer: ${URL_01}"' in script
+
+
+@needs_bash
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs curl")
+def test_the_redirect_is_followed_live_against_a_server_that_rotates_the_session(tmp_path):
+    """The behaviour, not just the text: only the *fresh* session id is accepted.
+
+    The server below issues a new jsessionid on every run and refuses any other,
+    which is what a real one does once the captured session has expired -- or
+    for anyone who is not the person who made the capture.
+    """
+    import secrets
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    fresh = secrets.token_hex(16).upper()
+    seen: dict = {}
+
+    class Tomcat(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", f"/notes;jsessionid={fresh}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            seen["path"] = self.path
+            ok = self.path == f"/notes;jsessionid={fresh}"
+            body = b"<html>your marks</html>" if ok else b"session expired"
+            self.send_response(200 if ok else 403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Tomcat)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        path = tmp_path / "chain.sh"
+        path.write_text(_script_for(_session_capture(base), 1))
+        done = subprocess.run(
+            [BASH, str(path)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "TMPDIR": str(tmp_path)},
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert seen["path"] == f"/notes;jsessionid={fresh}", seen
+    assert "step 02: HTTP 200" in done.stdout, done.stdout + done.stderr
+    assert CAPTURED_JSESSIONID not in seen["path"]
+
+
+def test_a_session_bound_value_is_never_a_fallback_but_a_fixed_name_can_be(load):
+    """A captured ticket or CSRF token in a fallback is still a hardcoded one.
+
+    It is in the file, it only ever worked for whoever made the capture, and
+    only that day. A URL or a name the site chose is the same for everyone,
+    so it may still stand in when a live response does not give it up.
+    """
+    script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
+    grabs = re.findall(r'^\w+="\$\(grab "\$WORK/step\d+" (\S+) (\S+) (RT_\w+)\)"', script, re.M)
+    assert grabs, "this chain re-extracts values"
+    for name, fallback, override in grabs:
+        literal = fallback.strip("'")
+        assert literal == "" or replay._is_fixed_value(literal), (name, literal)
+        assert override == replay._env_name(name)
+
+
+def test_what_counts_as_fixed():
+    """The values the real captures hold, each on the side it belongs on."""
+    fixed = [
+        "SAMLv2ProviderConfiguration", "_shib_idp_rememberConsent",
+        "/uPortal/f/Etud-Accueil/normal/render.uP", "https://si-etudiants.imtbs-tsp.eu",
+    ]
+    session_bound = [
+        "ST-6918490-BKETYhtQ2wJJ-vgRleDC6dOvrPI-cas6",       # CAS ticket
+        "_931b4b3799a797d10dec5879b78b8be45b636c03",         # Shibboleth CSRF
+        CAPTURED_JSESSIONID,                                 # Tomcat session
+        "e1s4",                                              # Spring Webflow state
+        "996cd155-7b73-4ae1-9c02-6604ef38ffea_ZXlKaGJHY2",   # CAS execution
+        "PHNhbWxwOkF1dGhuUmVxdWVzdCBJRD0i",                   # SAML message
+        "Portail|Portail|843|843||",                         # carries the user's group
+    ]
+    assert [v for v in fixed if not replay._is_fixed_value(v)] == []
+    assert [v for v in session_bound if replay._is_fixed_value(v)] == []
+
+
+@needs_bash
+def test_a_value_the_live_response_lacks_is_not_replaced_by_the_captured_one(load, tmp_path):
+    """No silent stale value: say so, say how to supply one, and count it."""
+    helper = grab_helper(load)
+    (tmp_path / "r.headers").write_text("")
+    (tmp_path / "r.body").write_text("<html>no token here</html>")
+
+    def run(extra_env):
+        harness = tmp_path / "run.sh"
+        harness.write_text(
+            f"set -uo pipefail\n{helper}\nMISSING_LIVE=0\n"
+            f'v="$(grab "{tmp_path}/r" csrf_token \'\' RT_CSRF_TOKEN)"\n'
+            'printf "[%s]" "$v"\n'
+        )
+        return subprocess.run(
+            [BASH, str(harness)], capture_output=True, text=True,
+            env={**{k: v for k, v in os.environ.items() if k != "RT_CSRF_TOKEN"}, **extra_env},
+        )
+
+    without = run({})
+    assert without.stdout == "[]", "a session-bound value must not be invented"
+    assert "No captured value is sent in its place" in without.stderr
+    assert "RT_CSRF_TOKEN=..." in without.stderr
+
+    supplied = run({"RT_CSRF_TOKEN": "csrf-supplied-by-hand"})
+    assert supplied.stdout == "[csrf-supplied-by-hand]"
+    assert "Using RT_CSRF_TOKEN, as supplied" in supplied.stderr
+
+
+def test_session_state_is_scrubbed_from_comments_and_labels():
+    assert replay._scrub("GET /MesNotes;jsessionid=ABC123") == "GET /MesNotes"
+    assert replay._scrub("Referer: https://idp.test/SSO?execution=e1s4") == "Referer: https://idp.test/SSO"
+    assert replay._scrub("HTTP 302 Location") == "HTTP 302 Location"

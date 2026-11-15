@@ -13,7 +13,9 @@ import re
 import shlex
 import textwrap
 
+from . import har
 from .graph import CREDENTIAL_PARAM, IDENTITY_PARAM, DependencyGraph
+from .provenance import token_candidates
 
 #: Headers worth replaying. Hop-by-hop and fingerprinting headers are noise.
 _KEEP = {
@@ -41,6 +43,55 @@ _SHELL_UNSAFE = re.compile(r'(["\\`$])')
 #: candidate by being long and high-entropy -- and an opaque identifier is
 #: usually a bearer value, so the default has to be the careful one.
 _PUBLIC_SHAPE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|/)", re.I)
+
+#: Word boundaries inside an identifier: an all-caps run, a Capitalised word, a
+#: lowercase run, a single capital, a number.
+_CHUNK = re.compile(r"[A-Z]{2,}(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[A-Z]|\d+")
+
+
+def _is_fixed_value(value: str) -> bool:
+    """Is this the kind of value that is the same for everyone, every time?
+
+    A URL or path names a public endpoint, and a value made of words --
+    `SAMLv2ProviderConfiguration`, `_shib_idp_rememberConsent` -- is a name the
+    site chose, not something minted for one session. Those are safe to carry in
+    a script someone else will run next month. Everything else that reaches this
+    test was already judged long and high-entropy, and is treated as tied to the
+    session that made the capture: a ticket, a CSRF token, a jsessionid, a
+    flow id like `e1s4`. The test errs that way on purpose -- a fixed name taken
+    for a session value costs a warning; the reverse ships somebody's session.
+    """
+    if _PUBLIC_SHAPE.match(value):
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        return False
+    chunks = _CHUNK.findall(value)
+    if "".join(chunks) != re.sub(r"[_.-]", "", value):
+        return False
+    numbers = [chunk for chunk in chunks if chunk.isdigit()]
+    if len(numbers) > 1 or any(len(chunk) > 2 for chunk in numbers):
+        return False
+    return all(
+        len(chunk) <= 2 or re.search(r"[aeiouyAEIOUY]", chunk)
+        for chunk in chunks
+        if chunk.isalpha()
+    )
+
+
+#: The parts of a URL that carry session state: everything from a `;` matrix
+#: parameter (`;jsessionid=...`) or a `?` query onwards.
+_URL_STATE = re.compile(r"(https?://[^\s;?'\"]*|/[^\s;?'\"]*)[;?][^\s'\"]*")
+
+
+def _scrub(text: str) -> str:
+    """Free text with the session-bound parts of any URL in it removed.
+
+    For comments and labels. They are never sent, but a script is a file people
+    share, and `check 35 200 'GET /MesNotes;jsessionid=219F...'` or a comment
+    quoting a `Referer` with a ticket in it leaks exactly what the requests
+    themselves no longer carry.
+    """
+    return _URL_STATE.sub(lambda match: match.group(1), text or "")
 
 
 def _is_credential(name: str) -> bool:
@@ -307,6 +358,15 @@ failed() {
 
 
 _EPILOGUE = r'''
+if [ "$MISSING_LIVE" != 0 ]; then
+  cat >&2 <<NOTE
+
+$MISSING_LIVE value(s) could not be read from the live responses, and no
+captured value was sent in their place: those were tied to the session that
+made the capture, so they would only ever have worked for that person, that day.
+The notes above say which, and the variable to set to supply one yourself.
+NOTE
+fi
 if [ "$DIVERGED" = 1 ]; then
   cat >&2 <<'NOTE'
 
@@ -335,6 +395,16 @@ _GRAB = r'''
 # take: a query parameter on a redirect, an HTML form field either way round,
 # and an object property with the name quoted or bare.
 #
+#   grab PREFIX NAME FALLBACK [OVERRIDE]
+#
+# FALLBACK is empty for anything tied to a session -- a ticket, a CSRF token, a
+# flow id. The captured one would be stale, and specific to whoever made the
+# capture, so it is not in this script at all: a failed extraction leaves the
+# value empty and says so, rather than sending something that only ever worked
+# for one person once. Only fixed values -- a URL, a name the site chose -- carry
+# a fallback. OVERRIDE names an environment variable that is used if, and only
+# if, the live response does not give the value up.
+#
 # Two quite different things can go wrong, and they need different answers, so
 # they are reported differently: the name may not appear anywhere a value could
 # follow it -- meaning the live flow differs from the captured one, or the page
@@ -342,19 +412,15 @@ _GRAB = r'''
 # patterns match, which is a gap worth fixing.
 #
 # Telling those apart needs exactly the question the patterns ask -- is the name
-# here *with a value after it* -- and nothing looser. Two weaker tests both get
-# this wrong on real pages. A substring search for the name answers yes far too
-# readily: "auth" occurs inside "Authentication". And looking for the name in
-# key position is still not enough, because a page may write the key without a
-# value: this capture contains
+# here *with a value after it* -- and nothing looser. A substring search for the
+# name answers yes far too readily ("auth" occurs inside "Authentication"), and
+# a page may write the key without a value, as in
 #
 #     self.location.href = self.location.href.split('?')[0] + '?auth=' + providerName;
 #
-# where `?auth=` is followed by a quote and a variable. No pattern can read that
-# -- the value only exists once the browser runs the script -- so it has to be
-# reported as "not available here", not as a pattern that needs fixing.
+# where the value only exists once the browser runs the script.
 grab() {
-  local prefix="$1" name="$2" fallback="$3" value="" named=0
+  local prefix="$1" name="$2" fallback="$3" override="${4:-}" value="" named=0
   for file in "${prefix}.headers" "${prefix}.body"; do
     [ -s "$file" ] || continue
     grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]" \
@@ -367,23 +433,65 @@ grab() {
     [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     if [ -n "$value" ]; then break; fi
   done
-  if [ -z "$value" ]; then
-    if [ "$named" = 0 ]; then
-      printf 'note: %s is not in the response at %s anywhere a value could be read\n' \
-        "$name" "$prefix" >&2
-      printf '      from. Either the live flow differs from the captured one -- often\n' >&2
-      printf '      server-side state built up by pages this chain does not visit -- or\n' >&2
-      printf '      the page builds the value in script, where no pattern reaches it.\n' >&2
-      printf '      Sending the captured value instead.\n' >&2
-    else
-      printf 'warning: %s is named in %s but none of the patterns could read its value;\n' \
-        "$name" "$prefix" >&2
-      printf '         sending the captured one instead. This is a gap in the extractor\n' >&2
-      printf '         rather than a change upstream -- that file is worth a look.\n' >&2
-    fi
+  if [ -n "$value" ]; then
+    printf '%s' "$value"
+    return 0
+  fi
+
+  if [ "$named" = 0 ]; then
+    printf 'note: %s is not in the response at %s anywhere a value could be read\n' \
+      "$name" "$prefix" >&2
+    printf '      from. Either the live flow differs from the captured one -- often\n' >&2
+    printf '      server-side state built up by pages this chain does not visit -- or\n' >&2
+    printf '      the page builds the value in script, where no pattern reaches it.\n' >&2
+  else
+    printf 'warning: %s is named in %s but none of the patterns could read its value;\n' \
+      "$name" "$prefix" >&2
+    printf '         this is a gap in the extractor rather than a change upstream --\n' >&2
+    printf '         that file is worth a look.\n' >&2
+  fi
+
+  if [ -n "$override" ] && [ -n "${!override-}" ]; then
+    printf '      Using %s, as supplied.\n' "$override" >&2
+    value="${!override}"
+  elif [ -n "$fallback" ]; then
+    printf '      Sending the captured value instead: it is a fixed name, not a\n' >&2
+    printf '      session value, so it is the same for everyone.\n' >&2
     value="$fallback"
+  else
+    printf '      No captured value is sent in its place: it would be stale, and\n' >&2
+    printf '      specific to the session that made the capture, so the step that\n' >&2
+    printf '      needs it will most likely fail. To supply one yourself:\n' >&2
+    printf '          %s=... %s\n' "${override:-the variable}" "$0" >&2
+    MISSING_LIVE=$((MISSING_LIVE + 1))
   fi
   printf '%s' "$value"
+}
+MISSING_LIVE=0
+
+# The URL a redirect sends the next step to, read from the live response --
+# never the captured one. A redirect target is where session state rides along:
+# `;jsessionid=<id>`, a flow id like `?execution=<step>`, a ticket. Following the
+# live Location is exactly what the browser did, and it is the only way the
+# next step lands where this server, this time, wants it to.
+location() {
+  local prefix="$1" base="$2" target="" origin=""
+  target=$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' \
+    "${prefix}.headers" 2>/dev/null | tail -1 | tr -d '\r')
+  if [ -z "$target" ]; then
+    printf 'note: %s did not redirect, so the step after it has no URL to go to.\n' \
+      "$prefix" >&2
+    printf '      The capture had a redirect here; see the status reported for it.\n' >&2
+    return 0
+  fi
+  origin=$(printf '%s' "$base" | sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://[^/?#;]+).*|\1|')
+  case "$target" in
+    [A-Za-z]*://*) ;;
+    //*) target="${base%%//*}${target}" ;;
+    /*) target="${origin}${target}" ;;
+    *) base="${base%%[?#]*}"; target="${base%/*}/${target}" ;;
+  esac
+  printf '%s' "$target"
 }
 '''
 
@@ -611,13 +719,25 @@ def _credentials_in(entry) -> dict[str, str]:
     return found
 
 
-def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
+def _flags(
+    entry,
+    bindings: _Bindings,
+    step: int,
+    earlier_urls: dict[str, str] | None = None,
+) -> list[str]:
     """curl flags for one request, one per list item.
 
     ``step`` is the human, 1-based step number, so the position used to decide
-    which variables are in scope yet is one less.
+    which variables are in scope yet is one less. The URL itself is not among
+    the flags: it is assigned to `URL_NN` just before, because it may be the
+    live Location of an earlier step rather than anything from the capture.
+
+    ``earlier_urls`` maps the captured URL of each earlier step to the variable
+    holding the URL that step actually went to, so a header that repeats one --
+    a Referer, nearly always -- repeats the live one.
     """
     position = step - 1
+    earlier_urls = earlier_urls or {}
     flags = [
         "-sS",
         # Without this a gzipped response reaches the extractor as binary.
@@ -633,7 +753,14 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
     for header in entry.reqHeaders:
         if (header.get("name") or "").lower() not in _KEEP:
             continue
-        pair = f"{header['name']}: {header.get('value', '')}"
+        value = header.get("value", "")
+        live = earlier_urls.get(har.normalize_url(value))
+        if live:
+            # The page this request came from, as it was this run: the captured
+            # Referer carries that page's flow id or session id along with it.
+            flags.append(f'-H "{header["name"]}: ${{{live}}}"')
+            continue
+        pair = f"{header['name']}: {value}"
         flags.append(f"-H {bindings.interpolate(pair, position=position)}")
 
     if entry.postParams and "urlencoded" in (entry.postMime or ""):
@@ -667,8 +794,70 @@ def _flags(entry, bindings: _Bindings, step: int) -> list[str]:
         # require one answer 411. The browser sent "Content-Length: 0" here.
         flags.append("-H 'Content-Length: 0'")
 
-    flags.append(bindings.interpolate(entry.url, position=position))
+    flags.append(f'"$URL_{step:02d}"')
     return flags
+
+
+def _drop_unused_extractions(body: list[str]) -> list[str]:
+    """Remove `grab` lines whose variable nothing reads any more.
+
+    Following live redirects makes many extractions redundant -- the ticket a
+    redirect carries arrives with the Location itself. Left in, they cost a
+    request's worth of noise each, and when one fails it reports a missing
+    value that no step actually needed.
+    """
+    text = "\n".join(body)
+    kept: list[str] = []
+    skip_echo: str | None = None
+    for line in body:
+        match = re.match(r'^([A-Z][A-Z0-9_]*)="\$\(grab ', line)
+        if match:
+            variable = match.group(1)
+            uses = text.count(f"${{{variable}}}") - text.count(f'echo "  {variable}=${{{variable}}}"')
+            if uses <= 0:
+                skip_echo = variable
+                continue
+        if skip_echo and line == f'echo "  {skip_echo}=${{{skip_echo}}}"':
+            skip_echo = None
+            continue
+        kept.append(line)
+    return kept
+
+
+def _note_values_sent_as_captured(script: str, graph, steps: list[int]) -> str:
+    """Say, at the top, which session-looking values are still sent as captured.
+
+    Some values cannot be traced to any response at all -- a device fingerprint
+    computed by the page, say -- so there is nothing to re-extract and nothing to
+    follow. They are sent as captured because there is no better answer, and the
+    one thing worse than that is doing it silently. Fields are named, values are
+    not.
+    """
+    code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    found: list[str] = []
+    for position, node in enumerate(steps):
+        for location, name, value, raw in token_candidates(graph.entries[node]):
+            if _is_credential(name) or _is_fixed_value(value):
+                continue
+            if any(len(text) >= _MIN_SUBSTITUTION and text in code for text in (value, raw)):
+                entry = f'step {position + 1}: {location} "{name}"'
+                if entry not in found:
+                    found.append(entry)
+    if not found:
+        return script
+    note = [
+        "#",
+        f"# {len(found)} value(s) look tied to a session or a device but are sent as",
+        "# captured: nothing in the capture produced them, so there is nothing to",
+        "# re-extract. If one is specific to the account or browser that made the",
+        "# capture, the step sending it may not work for anyone else:",
+        "#",
+        *(f"#     {item}" for item in found[:12]),
+    ]
+    if len(found) > 12:
+        note.append(f"#     ... and {len(found) - 12} more")
+    head, separator, rest = script.partition("\nset -uo pipefail")
+    return head + "\n" + "\n".join(note) + separator + rest
 
 
 def as_curl_script(
@@ -695,7 +884,7 @@ def as_curl_script(
     lines = [
         "#!/usr/bin/env bash",
         "# Generated by request-tree: the mandatory chain leading to",
-        f"#   {graph.entries[target].url}",
+        f"#   {_scrub(graph.entries[target].url)}",
         "#",
         "# Replay order matters: each step depends on cookies or tokens produced by",
         "# an earlier one. Cookies are carried automatically in a shared jar.",
@@ -782,43 +971,82 @@ def as_curl_script(
 
     lines += [_GRAB]
 
+    position_of = {node: index for index, node in enumerate(steps)}
+    #: captured URL (normalized) -> the variable holding where that step went
+    earlier_urls: dict[str, str] = {}
+    body: list[str] = []
     for step, node in enumerate(steps):
         entry = graph.entries[node]
         human = step + 1
         role = "" if node in chain_set else "  (dependency, not a step of the chain)"
+        shown = f"{entry.method} {_scrub(entry.path)}"
 
-        lines.append(f"# --- step {human}/{len(steps)}: {entry.method} {entry.path}{role}")
+        body.append(f"# --- step {human}/{len(steps)}: {shown}{role}")
         for later in steps[step + 1 :]:
             for edge in graph.edges_of(later).get(node, [])[:4]:
-                lines.append(f"#     provides: {edge.why}")
+                body.append(f"#     provides: {_scrub(edge.why)}")
         if entry.aborted:
-            lines.append("#     NOTE: incompletely captured (status 0) in the original export")
+            body.append("#     NOTE: incompletely captured (status 0) in the original export")
         for note in bindings.external.get(step, []):
-            lines.append(f"#     NOTE: {note}")
+            body.append(f"#     NOTE: {_scrub(note)}")
+
+        # Where this step goes. Reached by a redirect from a step this script
+        # performs: wherever that step's live response says, as the browser did.
+        # The same address as an earlier step -- a form posting back to its own
+        # page: wherever that step actually went. Otherwise, the captured URL
+        # with any re-extracted values swapped in.
+        redirected_from = max(
+            (
+                position_of[parent]
+                for parent, edges in graph.edges_of(node).items()
+                if parent in position_of and any(e.kind == "redirect" for e in edges)
+            ),
+            default=None,
+        )
+        key = har.normalize_url(entry.url)
+        if redirected_from is not None:
+            source = redirected_from + 1
+            body.append(
+                f'URL_{human:02d}="$(location "$WORK/step{source:02d}" "$URL_{source:02d}")"'
+                f"   # where step {source} redirected to"
+            )
+        elif key in earlier_urls:
+            body.append(f'URL_{human:02d}="${{{earlier_urls[key]}}}"   # the page it posts back to')
+        else:
+            body.append(
+                f"URL_{human:02d}={bindings.interpolate(entry.url, position=step)}"
+            )
 
         # One flag per line: captured tokens are routinely kilobytes long, so a
         # single-line curl would be unreadable and uneditable.
-        flags = _flags(entry, bindings, human)
-        lines.append("curl \\")
-        lines.extend(f"  {flag} \\" for flag in flags[:-1])
-        lines.append(
+        flags = _flags(entry, bindings, human, earlier_urls)
+        body.append("curl \\")
+        body.extend(f"  {flag} \\" for flag in flags[:-1])
+        body.append(
             f'  {flags[-1]} > "$WORK/step{human:02d}.code" '
             f'|| failed {human:02d} "$?"'
         )
         expected = entry.status if entry.status else "000"
-        label = f"{entry.method} {entry.path}"
-        lines.append(f"check {human:02d} {expected} {shlex.quote(label)}")
+        body.append(f"check {human:02d} {expected} {shlex.quote(shown)}")
+        earlier_urls[key] = f"URL_{human:02d}"
 
         for variable, name, source, fallback in bindings.extractions.get(step, []):
-            lines.append(
+            # A fixed value may stand in when the live response does not give it
+            # up; a session-bound one never does -- it would only ever have
+            # worked for whoever made the capture, and only that day.
+            kept = fallback if _is_fixed_value(fallback) else ""
+            body.append(
                 f'{variable}="$(grab "$WORK/step{human:02d}" {shlex.quote(name)} '
-                f'{shlex.quote(fallback)})"   # from the {source}'
+                f'{shlex.quote(kept)} {_env_name(name)})"   # from the {source}'
             )
-            lines.append(f'echo "  {variable}=${{{variable}}}"')
-        lines.append("")
+            body.append(f'echo "  {variable}=${{{variable}}}"')
+        body.append("")
 
+    body = _drop_unused_extractions(body)
+    lines += body
     lines.append(_EPILOGUE)
-    return "\n".join(lines)
+    script = "\n".join(lines)
+    return _note_values_sent_as_captured(script, graph, steps)
 
 
 def as_har(log: dict, ids: list[int], target_url: str, description: str) -> dict:
