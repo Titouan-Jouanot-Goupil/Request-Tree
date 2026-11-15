@@ -1,14 +1,9 @@
-# One service, one image, one port. Put your own reverse proxy in front of it.
+# Production override for plain docker compose: layer it on compose.yml.
 #
-#   cp .env.example .env                 then edit it
-#   docker compose up --build            local
-#   docker compose build                 then: docker stack deploy -c docker-compose.yml request-tree
+#   docker compose -f compose.yml -f compose.prod.yml up -d --build
 #
-# Swarm notes: `build:` is ignored by `docker stack deploy`, which uses `image:`,
-# so build (and push to a registry for multi-node) first. There is deliberately
-# no container_name, no depends_on and no bind mount -- none of those work in
-# swarm. Swarm ignores `restart:` and uses `deploy.restart_policy`; compose
-# ignores `deploy` and uses `restart:`. Both are set so either works.
+# It only adds `restart:`, which compose honours and swarm ignores (swarm uses
+# `deploy.restart_policy` from compose.yml instead).
 services:
   request-tree:
       restart: unless-stopped

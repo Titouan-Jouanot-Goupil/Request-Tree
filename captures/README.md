@@ -36,5 +36,5 @@ is not on this machine.
    prints the root label, the hop count and the ancestor count to put in the
    case, and the chain it found.
 
-`backend/tests/conftest.py` also picks up captures from here, so the regression
-tests in `test_real_capture.py` run against them rather than skipping.
+The unit tests look here too: `test_real_capture.py` picks the capture that
+recorded `cas.imtbs-tsp.eu` (by host, not by file order) and skips if none did.

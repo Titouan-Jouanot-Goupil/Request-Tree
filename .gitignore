@@ -20,3 +20,6 @@ ERROR.md
 !backend/**/*.sh
 request-tree-*.har
 *.tsbuildinfo
+
+# Personal requirements memory (see the tests-metiers skill): not project docs.
+TESTS_METIERS.md

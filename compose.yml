@@ -1,14 +1,14 @@
 # One service, one image, one port. Put your own reverse proxy in front of it.
 #
-#   cp .env.example .env                 then edit it
-#   docker compose up --build            local
-#   docker compose build                 then: docker stack deploy -c docker-compose.yml request-tree
+#   docker compose up --build                                    dev
+#   docker compose -f compose.yml -f compose.prod.yml up -d      prod (adds restart:)
+#   docker compose build && docker stack deploy -c compose.yml request-tree   swarm
 #
 # Swarm notes: `build:` is ignored by `docker stack deploy`, which uses `image:`,
 # so build (and push to a registry for multi-node) first. There is deliberately
 # no container_name, no depends_on and no bind mount -- none of those work in
-# swarm. Swarm ignores `restart:` and uses `deploy.restart_policy`; compose
-# ignores `deploy` and uses `restart:`. Both are set so either works.
+# swarm. Swarm restarts through `deploy.restart_policy` below; plain compose
+# ignores that and restarts through the `restart:` that compose.prod.yml adds.
 services:
   request-tree:
     # `target` is pinned because the Dockerfile has a third stage after this one
@@ -30,6 +30,7 @@ services:
       BODY_PREVIEW_KB: "${BODY_PREVIEW_KB:-64}"
       TOKEN_LOOKBACK: "${TOKEN_LOOKBACK:-500}"
       MAX_BODY_SCAN: "${MAX_BODY_SCAN:-4000000}"
+      MAX_POST_TEXT: "${MAX_POST_TEXT:-262144}"
     deploy:
       replicas: 1
       restart_policy:

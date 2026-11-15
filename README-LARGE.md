@@ -19,9 +19,42 @@ turns that list into a dependency graph and highlights the minimal path.
   └ redirect + token "token"             → #305 GET Agenda.asp   ← selected
 ```
 
-13 steps out of 356 requests, each annotated with *why* it is mandatory.
+13 steps out of 356 requests, each annotated with *why* it is mandatory. The
+chain can then be exported as a `.har`, or as a curl script that replays it with
+fresh tickets and tokens.
 
-## Run it
+## Contents
+
+- [Technologies](#technologies)
+- [How to run](#how-to-run)
+- [Environment variables](#environment-variables)
+- [Behind a reverse proxy](#behind-a-reverse-proxy)
+- [Docker Swarm](#docker-swarm)
+- [Using the app](#using-the-app)
+- [Replay scripts](#replay-scripts)
+- [How it decides what is mandatory](#how-it-decides-what-is-mandatory)
+- [Tests](#tests)
+- [Tests métiers](#tests-métiers)
+- [Project layout](#project-layout)
+- [Troubleshooting](#troubleshooting)
+
+## Technologies
+
+| Category | Technology | Why |
+|---|---|---|
+| Backend | Python 3.12, FastAPI 0.115, uvicorn 0.34 | Analysis is stdlib-only Python; FastAPI serves the API and the built frontend on one port |
+| Frontend | React 18, TypeScript 5, Vite 6 | Single-page app, built once at image build time |
+| Graph view | React Flow (`@xyflow/react` 12) | Pan, zoom and minimap; node and label positions come from the server |
+| Storage | Files on a named Docker volume | One directory per uploaded capture; no database |
+| Packaging | Multi-stage Dockerfile, Docker Compose | One image; the compose file is also a valid swarm stack |
+| Tests | pytest, httpx; `backend/btests` | Unit tests on synthetic fixtures; acceptance tests on real captures |
+
+There is no nginx in this project by design: put your own reverse proxy in front
+of it.
+
+## How to run
+
+### Dev
 
 ```bash
 docker compose up --build
@@ -29,18 +62,94 @@ docker compose up --build
 
 Then open <http://localhost:8080> and drop in a `.har`.
 
-There is no nginx in this project by design — put your own reverse proxy in front
-of port 8080.
+Or run the two parts separately, with Vite proxying `/api` to the backend:
 
-Copy `.env.example` to `.env` first if you want to change the port, the upload
-limit, or the sub-path. There is no nginx in this project by design — put your
-own reverse proxy in front of it.
+```bash
+python -m venv .venv && .venv/bin/pip install -r backend/requirements.txt
+cd backend && ../.venv/bin/python -m uvicorn app.main:app --reload --port 8080
+```
 
-### Behind a reverse proxy
+```bash
+cd frontend && npm install && npm run dev
+```
 
-nginx forwards the original path untouched when `proxy_pass` has no trailing
-URI, so the app has to answer under the prefix itself. Set `BASE_PATH` to match
-the location block:
+### Prod
+
+```bash
+cp .env.example .env
+docker compose -f compose.yml -f compose.prod.yml up -d --build
+```
+
+`compose.prod.yml` only adds `restart: unless-stopped`. Edit `.env` to change the
+port, the upload limit or the sub-path; see [Environment variables](#environment-variables).
+
+### Test
+
+```bash
+.venv/bin/pip install pytest httpx
+cd backend && ../.venv/bin/python -m pytest
+```
+
+`pytest` and `httpx` are test-only, so they are not in `backend/requirements.txt`.
+End-to-end tests are described in [Tests métiers](#tests-métiers).
+
+### Uploading a capture needs no rebuild and no restart
+
+The image contains code only; captures are runtime data. Uploading posts to the
+running container, which parses the file and writes it to the `sessions` volume.
+Nothing is rebuilt, nothing restarts, and the page does not reload. Captures stay
+listed across restarts and redeploys because they live on the volume. You only
+rebuild when the source code changes.
+
+## Environment variables
+
+Copy `.env.example` to `.env`. Everything is read at container start, so a change
+needs a restart, never a rebuild.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PUBLISH_PORT` | `8080` | Host port to publish on. The container always listens on 8080. Compose only. |
+| `PUBLISH_HOST` | `127.0.0.1` | Host interface to publish on. `127.0.0.1` keeps it reachable only through your proxy. Compose only. |
+| `BASE_PATH` | *(empty)* | Sub-path the app is served under. See below. |
+| `MAX_UPLOAD_MB` | `256` | Largest capture accepted. A rich session is easily 50–100 MB. |
+| `SESSION_RETENTION_DAYS` | `30` | Captures older than this are deleted at startup. `0` keeps them forever. |
+| `BODY_PREVIEW_KB` | `64` | How much of each response body is stored for the inspector. |
+| `TOKEN_LOOKBACK` | `500` | How many requests back to search for the response that produced a value. |
+| `MAX_BODY_SCAN` | `4000000` | Largest response body scanned for token provenance, in bytes. |
+| `MAX_POST_TEXT` | `262144` | Largest request body kept verbatim, in bytes. |
+| `RT_TIMEOUT` | `300` | Seconds a single replay may take in the tests métiers. `compose.test.yml` only. |
+
+Read by the image but not meant to be set in `.env`: `DATA_DIR` (`/data`, where
+captures are stored), `STATIC_DIR` (`/srv/static`, the built frontend) and
+`BUILD_ID` (overrides the build fingerprint, which is otherwise a hash of the
+server sources and bundle).
+
+**`BASE_PATH`.** Set it when a reverse proxy forwards a sub-path *without*
+stripping it. nginx does that when `proxy_pass` has no trailing URI, so
+`BASE_PATH` must then match the `location` block. With a trailing slash on
+`proxy_pass`, nginx strips the prefix and `BASE_PATH` must stay empty. Full
+example in [Behind a reverse proxy](#behind-a-reverse-proxy).
+
+**The analysis limits.** The defaults suit captures of a few thousand requests;
+raising them costs analysis time and memory, not correctness. `TOKEN_LOOKBACK`
+was measured on a real SSO capture: the median distance between a value and the
+response that produced it is 1, the 99th percentile 161, so 500 is generous.
+
+**`MAX_POST_TEXT`** is different from the other limits: it is not about display
+but about what a replay script sends. A truncated request body is an invalid
+request, not a smaller one — a 16 KB JSON payload cut at 4000 characters once
+made a replay step answer 400. Raise it only if you replay requests with larger
+payloads.
+
+**Credentials for the tests métiers** (`RT_USERNAME`, `RT_PASSWORD`) are read by
+`compose.test.yml` but deliberately left out of `.env.example`: the suite prompts
+for them at the terminal, so they never sit in a file. Setting them in `.env`
+works for an unattended run, at the price of storing them on disk.
+
+## Behind a reverse proxy
+
+nginx forwards the original path untouched when `proxy_pass` has no trailing URI,
+so the app has to answer under the prefix itself:
 
 ```nginx
 location /reverse {
@@ -55,87 +164,34 @@ PUBLISH_PORT=8081
 BASE_PATH=/reverse
 ```
 
-If you add a trailing slash (`proxy_pass http://127.0.0.1:8081/;`) nginx strips
-the prefix instead, and `BASE_PATH` must be left empty.
-
 The bundle is built with relative asset URLs and told where it lives by a
-`<base>` tag the server injects into the shell, so **one image serves any
-sub-path** — changing `BASE_PATH` needs a restart, never a rebuild. With a
-prefix configured the root deliberately 404s rather than half-working, so a
-mismatched proxy fails loudly.
+`<base>` tag the server injects into the page, so **one image serves any
+sub-path**. With a prefix configured, the root deliberately 404s rather than
+half-working, so a mismatched proxy fails loudly.
 
-### Checking which build you are running
+## Docker Swarm
 
-Every instance checks itself on startup and on `/api/health`: it analyses a tiny
-capture it carries internally and reports whether the answers match what current
-code gives. A stale image fails that check, says so in a red banner in the UI,
-and logs an error on startup.
-
-```bash
-curl -s localhost:8080/api/health
-# {"status":"ok","sessions":1,"build":"eace5a4f2406","selfTestOk":true,"failedChecks":[]}
-```
-
-`selfTestOk: false` means the container is running older code than you think,
-whatever its fingerprint says. For a side-by-side comparison of two instances:
-
-```bash
-curl -s "localhost:8080/api/diagnostics?target=305"
-```
-
-That reports the build, the self-check, and for every stored capture its name,
-entry count, a hash of the uploaded bytes, and the chain it produces for that
-target. Diffing the output of two instances is decisive: a different `build`
-means different code, a different `sourceSha` means they are analysing different
-files, and identical values with different `spine` lengths would be a real bug.
-
-It is a hash of the server sources plus the built bundle, so it changes whenever
-either does. If it does not change after a rebuild, the container is not running
-the image you just built:
-
-```bash
-docker compose down -v
-docker compose build --no-cache
-docker compose up
-```
-
-`index.html` is served with `no-store`, so a cached shell can no longer pin an
-old hashed bundle — but a proxy in front of port 8080 can still do it, and the
-fingerprint is how you tell.
-
-### Uploading a capture needs no rebuild and no restart
-
-The image contains code only; captures are runtime data. Uploading posts to the
-running container, which parses the file and writes it to the `sessions` volume.
-Nothing is rebuilt, nothing restarts, and the page does not even reload. Captures
-stay listed across restarts and redeploys because they live on the volume.
-
-You only rebuild when the source code changes.
-
-### Docker Swarm
-
-The compose file is swarm-safe: no `container_name`, no `depends_on`, no bind
-mounts, no top-level `restart:`. Build first — `docker stack deploy` ignores
-`build:` and uses `image:`.
+`compose.yml` is swarm-safe: no `container_name`, no `depends_on`, no bind
+mounts. Swarm restarts the service through its `deploy.restart_policy`; plain
+compose ignores that, which is what the `restart:` in `compose.prod.yml` is for.
+Build first — `docker stack deploy` ignores `build:` and uses `image:`:
 
 ```bash
 docker compose build
-docker stack deploy -c docker-compose.yml request-tree
+docker stack deploy -c compose.yml request-tree
 ```
 
 For a multi-node swarm, push `request-tree:latest` to a registry your nodes can
-reach and reference it by that name. `replicas: 1` is deliberate: the volume is
-node-local, so a second replica would not see the same captures.
+reach. `replicas: 1` is deliberate: the volume is node-local, so a second replica
+would not see the same captures.
 
-| variable | default | meaning |
-| --- | --- | --- |
-| `MAX_UPLOAD_MB` | `256` | upload size ceiling |
-| `SESSION_RETENTION_DAYS` | `30` | delete captures older than this; `0` keeps them forever |
-| `BODY_PREVIEW_KB` | `64` | how much of each response body is kept for the UI |
-| `TOKEN_LOOKBACK` | `500` | how many requests back to search for a value's producer |
-| `DATA_DIR` | `/data` | where captures are stored |
+`compose.yml` pins `build.target: runtime`, because the Dockerfile has a third
+stage after it (the tests métiers runner) and a plain build would otherwise tag
+that one.
 
-## Finding requests
+## Using the app
+
+### Finding requests
 
 The filter box matches the URL. Prefix a term with a field to look anywhere else
 — terms are ANDed, matching is case-insensitive substring, `-` negates, and
@@ -155,38 +211,79 @@ Fields: `url`, `host`, `path`, `method`, `status` (`404` or `3xx`), `type`,
 `response-body`, and `text` for all of them at once.
 
 `response-body:` searches what the server sent back and `body:` what the request
-posted, both on any run of characters — paste a token or a fragment of HTML in
-and find which response first mentioned it. `text:` searches everything at once
-when you don't yet know where the value lives.
+posted, both on any run of characters — paste a token or a fragment of HTML and
+find which response first mentioned it.
 
 **Matches are highlighted wherever they are.** In the request list the matching
 text is highlighted in place; when the hit is somewhere the list can't show — a
 cookie value, a form field, a response body — the row gets a badge naming that
-field, with the surrounding text on hover. In the Request tab every hit is
-highlighted across the URL, query string, headers, cookies, body fields and the
-response body, and the body is scrolled to the first hit.
+field. In the Request tab every hit is highlighted across the URL, query string,
+headers, cookies, body fields and response body, and the body scrolls to the
+first one.
 
-URL-only filtering happens in the browser and stays instant as you type; field
-queries reach into headers, cookies and bodies, so they are resolved by the API.
+URL-only filtering happens in the browser and stays instant; field queries reach
+into headers, cookies and bodies, so the API resolves them.
 
-## Exporting what you found
+### Getting around
+
+Clicking a node in the tree selects it and re-roots the view on that request.
+**← Back** (or `Alt+Left`) returns to the previous selection.
+
+The **Guide** button explains, in the app itself: how to take a capture that
+isn't missing half the flow, how to read the tree (including what `cookie +1`
+means), what each export contains, the values a replay script asks for, the
+search syntax, and how to check which build is running.
+
+### Exporting what you found
 
 - **Export chain .har** — just the numbered steps.
 - **Export tree .har** — the chain plus everything it mandatorily depends on.
-- **Export .har** on the Tree tab — whatever the tree currently shows, honouring
-  the *mandatory only* and *include assets* toggles.
+- **Export .har** on the Tree tab — whatever the tree shows, honouring the
+  *mandatory only* and *include assets* toggles.
 
 Entries are copied verbatim and kept in capture order, so an export reopens in
-this tool, in the browser's network panel, or in any other HAR viewer. Re-importing
-an export reproduces the same chain — there is a test for exactly that.
+this tool, in a browser's network panel, or in any HAR viewer; re-importing one
+reproduces the same chain.
 
-### Replaying the chain
+### On a phone
+
+Below 760 px the two-pane layout cannot work — the left pane alone needs 380 px —
+so the app shows one pane at a time with a **Requests / Details** switcher, and
+picking a request moves to the detail side. Rows get taller for touch, the
+waterfall bar and size column give way to the URL, the minimap is hidden, and the
+guide opens full-screen.
+
+The breakpoint lives in `frontend/src/useMedia.ts` and `styles.css`. The switcher
+and the row height read it from the hook, because the timeline positions every
+row itself and the windowing maths has to agree with the CSS.
+
+### Checking which build you are running
+
+Every instance analyses a tiny capture it carries internally, on startup and on
+`/api/health`, and reports whether the answers match what current code gives. A
+stale image fails that check, says so in a red banner, and logs an error.
+
+```bash
+curl -s localhost:8080/api/health
+# {"status":"ok","sessions":1,"build":"eace5a4f2406","selfTestOk":true,"failedChecks":[]}
+```
+
+To compare two instances that disagree about the same capture:
+
+```bash
+curl -s "localhost:8080/api/diagnostics?target=305"
+```
+
+A different `build` means different code; a different `sourceSha` means they are
+not analysing the same file; identical values with different chain lengths would
+be a real bug.
+
+## Replay scripts
 
 **Copy as curl script** / **Download .sh** emits the chain as ordered `curl`
-calls sharing a cookie jar. Values that an earlier step produces are
-**re-extracted from the live response** and passed on in shell variables, so a
-ticket or a CSRF token is whatever the server just issued rather than the stale
-one from the capture:
+calls sharing a cookie jar. Values an earlier step produces are **re-extracted
+from the live response** and passed on in shell variables, so a ticket or a CSRF
+token is whatever the server just issued:
 
 ```bash
 TICKET="$(grab "$WORK/step01" ticket ST-414-…)"
@@ -194,29 +291,55 @@ curl … "https://idp.example/Authn/External?ticket=${TICKET}"
 ```
 
 The script runs the chain **and the requests it depends on**: a step often spends
-a token minted by a request that isn't itself a step, and leaving it out means
-the value can't be re-extracted. Each step saves its response under `$WORK` and
-checks its status against the captured one, reporting divergence at the step
-where it happens.
+a token minted by a request that isn't itself a step. Each step checks its status
+against the captured one and reports divergence where it happens. A variable is
+only used from the step after the one that sets it; earlier steps keep the
+captured value.
 
-**If the chain contains no login, the script says so at the top and refuses to
-pretend.** A capture taken while already signed in has nothing in it that can
-authenticate a fresh run, so every extraction will fall back to a stale value.
-The fix is in the capture: clear the site's cookies and record the sign-in too.
+### Values the script asks for
 
-If *Copy* is refused, the browser is blocking clipboard access because the page
-isn't on `https` or `localhost`; the button falls back to a legacy copy, and
-*Download .sh* always works.
+A script carries no secrets. Anything it needs from you is read from the
+environment, with no default, and declared by a `need` line. Run it with nothing
+set and it explains every value and stops, having sent nothing:
 
-## Getting around
+```
+missing: RT_USERNAME
+      the account name you sign in to cas.example.org with
+      -- field "username", sent at step 7.
 
-Clicking a node in the tree selects it, which re-roots the whole view on that
-request. **← Back** (or `Alt+Left`) returns to the previous selection, so you can
-follow a dependency, look around, and come back.
+2 value(s) missing. Supply them on the command line:
 
-A **Guide** button in the header explains, in the app itself: how to take a
-capture that isn't missing half the flow, how to read the tree (including what
-`cookie +1` means), what each export contains, and the search syntax.
+    RT_USERNAME=... RT_PASSWORD=... ./request-tree-305.sh
+
+Nothing has been sent yet.
+```
+
+- **Credentials** — `RT_USERNAME`, `RT_PASSWORD`, or whatever the login form
+  calls its fields (`RT_EMAIL`, `RT_J_USERNAME`…), in form or JSON bodies.
+  Browsers scrub them on export anyway.
+- **Values the page minted itself** — a client-side session id, idempotency key
+  or correlation id that no response contains. Often enough on its own to read
+  someone's data, so the captured one is never written into the script. Find it
+  in the capture (the inspector shows it) or in the browser's storage (cookies,
+  local and session storage, IndexedDB). Generate a fresh one only if it is
+  random rather than derived from your credentials; the script suggests a command
+  matching the captured value's shape.
+
+Values that are neither secret nor re-extractable, like a return URL passed
+along the flow, stay inline as captured.
+
+### Cleanup
+
+Everything a script writes — the cookie jar, every saved response — goes into one
+`request-tree-XXXXXXXX` directory under `$TMPDIR`, removed on exit, Ctrl-C or
+`kill`. `SIGKILL` cannot be trapped, so each run first sweeps leftovers of
+earlier runs (its own, untouched for an hour). `KEEP_RESPONSES=1` keeps them for
+debugging. `rm` does not overwrite; run with `TMPDIR=/dev/shm` to keep the
+workspace in RAM.
+
+**If the chain contains no login, the script says so at the top.** A capture
+taken while already signed in has nothing that can authenticate a fresh run. The
+fix is in the capture: clear the site's cookies and record the sign-in too.
 
 ## How it decides what is mandatory
 
@@ -224,128 +347,176 @@ Nothing in the engine knows what CAS, SAML or OAuth are. It tracks **where each
 value came from**: a request carrying a value that only exists because an earlier
 response emitted it depends on that response, whatever the protocol is called.
 
-| edge | mandatory | signal |
-| --- | --- | --- |
+| Edge | Mandatory | Signal |
+|---|---|---|
 | `redirect` | yes | an earlier 3xx whose `Location` resolves to this URL |
 | `token` | yes | a high-entropy value this request sends appears in an earlier response's body or headers |
 | `cookie` | yes | this request sends a `name=value` an earlier response `Set-Cookie`'d |
+| `client-value` | yes | this request and an earlier one send the same distinctive value, and no response produced it: the page minted it |
 | `initiator` | yes | Chrome's `_initiator` records what triggered the request |
 | `form-post` | yes | the POST target matches a `<form action>` in an earlier page |
 | `cookie-name` | yes | same cookie name, value since rotated |
 | `referer` | no | the `Referer` resolves to an earlier request's URL |
 | `body-link` | no | this URL appears verbatim in an earlier response body |
 
-Values are traced from query strings, URL fragments (OAuth implicit flows), form
-and JSON request bodies, and the `Authorization` / `X-CSRF-Token` / `X-Api-Key`
-family of headers.
+Values are traced from query strings (read from the URL when an exporter omits
+`queryString`), URL fragments (OAuth implicit flows), form and JSON request
+bodies, and the `Authorization` / `X-CSRF-Token` / `X-Api-Key` family of headers.
+Credentials are never treated as `client-value`.
 
-Verified against four unrelated flows: a real CAS → Shibboleth SAML2 → ASP.NET
-capture, OAuth2 + PKCE with a JWT bearer and no cookies at all, a classic form
-login with a CSRF token and a session cookie, and a site with no auth (which
-falls back to the first document navigation).
+Covered by fixtures for five unrelated topologies — CAS/SAML, OAuth2 + PKCE with
+a JWT bearer and no cookies, form login with CSRF and a session cookie, no auth
+at all, and a Chrome export — plus two real captures in the tests métiers.
 
-### Labels are placed by the layout, not nudged afterwards
+### Design notes
 
-Where an edge label goes is decided server-side, together with the node
-positions: each row gap is made exactly tall enough for the labels that belong
-in it, and labels sharing a gap take separate rows when they would otherwise
-touch. Positioning them in the browser cannot work, because by then the layout
-is fixed — in a single-column chain there is nowhere left to move a label to,
-and it ends up drawn over a node card. `backend/tests/test_layout.py` asserts no
-label overlaps another label or a node, for every target and every filter
-combination.
+**The chain is not a shortest path.** A long-lived session cookie creates one
+mandatory edge from an early request straight to a late one; shortest-path takes
+that shortcut and hides the login flow (on a real capture, 13 hops became 2). The
+chain walks the strongest **proximate** cause at each step instead.
 
-### URLs are compared normalized, not as raw strings
+**The chain follows the sign-in.** A redirect outranks the token edge that leads
+back to the credential POST, and the redirect's branch often dead-ends. When a
+branch still leads to a sign-in it is preferred outright; rank decides only
+between equals.
 
-A trailing bare `?` means exactly what no query means, but it does not survive a
-round trip through `urlsplit`/`urlunsplit` — the split records an empty query and
-the `?` cannot be rebuilt from it. Whether `urljoin` preserves it has varied
-between Python releases, so comparing raw URL strings made the graph depend on
-the interpreter: this capture, which contains four requests whose URL ends in a
-bare `?`, lost its `302 → Default.aspx?` edge under Python 3.12 and kept it
-under 3.14, and with it an entire authentication flow. All URL comparison and
-indexing now goes through `har.normalize_url`, and
-`backend/tests/test_url_matching.py` runs the analysis under both `urljoin`
-behaviours and asserts the two graphs are identical.
+**URLs are compared normalized.** A trailing bare `?` does not survive
+`urlsplit`/`urlunsplit`, and whether `urljoin` keeps it changed between Python
+releases — so the same capture once gave a 10-node tree under Python 3.12 and a
+28-node one under 3.14. All comparison goes through `har.normalize_url`.
 
-### The chain follows the sign-in, not just the strongest edge
+**Labels are placed by the server's layout.** Each row gap is sized for the
+labels that belong in it, so labels never cover each other or a node.
 
-Picking the strongest dependency at each fork is not enough to find the login. A
-redirect outranks the token edge that carries a ticket back to the credential
-POST, and the redirect's branch often dead-ends at the first page load — leaving
-the login present in the graph but missing from the chain, and a replay script
-that correctly but uselessly reports it cannot authenticate. When a branch still
-leads to a sign-in it is preferred outright, and rank only decides between
-equals. `test_a_reachable_login_is_always_on_the_chain` asserts that a login in
-the capture is never left off a chain that depends on it.
+**Missing data degrades, never fails.** Without response bodies, values cannot be
+traced to their producer and the UI says so; without `Referer`, navigation links
+disappear. Redirects and cookies always survive.
 
-### The chain is not a shortest path
-
-A long-lived session cookie creates a single mandatory edge from an early request
-straight to a late one. Shortest-path takes that shortcut and reports a two-hop
-chain, hiding the entire login flow — on the real capture it collapsed 13 hops to
-2. The chain is instead built by walking the strongest **proximate** cause at each
-step, so cookies show up as requirements rather than as shortcuts. There is a
-regression test for this.
-
-### When a capture is missing things
-
-Exports vary. If response bodies were stripped, values cannot be traced to their
-producer and the UI says so; redirects and cookies still work. If `Referer` is
-absent, navigation links disappear but token and cookie provenance is unaffected.
-Analysis degrades, it never fails.
-
-For the fullest picture, export with response content included — in Firefox,
-right-click in the Network panel → *Save All As HAR*.
-
-## Development
-
-Two processes, with Vite proxying `/api` to the backend:
+## Tests
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -r backend/requirements.txt
-cd backend && ../.venv/bin/python -m uvicorn app.main:app --reload --port 8080
+cd backend && ../.venv/bin/python -m pytest                       # everything
+cd backend && ../.venv/bin/python -m pytest tests/test_replay.py  # one file
+cd backend && ../.venv/bin/python -m pytest tests/test_replay.py::test_credentials_are_lifted_out_of_a_json_body
+cd frontend && npm run typecheck
 ```
+
+The suite runs on synthetic fixtures in `backend/tests/fixtures/` (regenerated by
+`tests/make_fixtures.py`). `test_real_capture.py` additionally runs against the
+CAS capture in `captures/`, found by host, and skips when it is absent — captures
+are never committed, since they can contain live credentials.
+
+Command-line analysis, without the UI:
 
 ```bash
-cd frontend && npm install && npm run dev
+cd backend && ../.venv/bin/python -m app.analyze_cli ../captures/<name>.har --target-match /api/orders
 ```
 
-Tests:
+## Tests métiers
+
+Unit tests prove the pieces work. These prove the **product** works: they drive
+the image that is about to ship, end to end, against a real capture — upload it,
+build the tree for the request that matters, generate the replay script, ask for
+credentials at the terminal, run it against the live site, and check that what
+comes back is the page you wanted rather than a login form answering 200.
 
 ```bash
-cd backend && ../.venv/bin/python -m pytest
+docker compose -f compose.test.yml build
+docker compose -f compose.test.yml run --rm tests
+docker compose -f compose.test.yml down -v
 ```
 
-The suite runs on synthetic fixtures in `backend/tests/fixtures/`. Tests in
-`test_real_capture.py` additionally run against any `.har` in the project root
-and skip when there is none — captures are never committed, since they can
-contain live credentials (`.gitignore` enforces this).
+The server is `request-tree:latest` unmodified; the runner is a third Dockerfile
+stage built `FROM` it, adding only curl and the harness. Production never runs
+these. Captures go in `captures/` (see the README there); a case whose capture is
+absent skips.
 
-Analyse without the UI:
+The output is one redacted transcript, written to be read and pasted: every call
+with its status and timing, every check with the value found beside the value
+expected, the chain, and the full replay log. Secrets become
+`<kind:length:hash>`, salted per run, so you can tell that the ticket extracted
+at step 14 is the one sent at step 15 without the value appearing. Credentials
+are held in memory only; `/tmp` in both containers is a tmpfs.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | everything passed |
+| 1 | a regression in this project — the offline stages analyse a stored capture, so they are deterministic |
+| 2 | the live site no longer matches the capture, or this machine has no network, credentials or capture |
+| 3 | the harness itself, including a redaction leak |
+
+Offline, against a server you started yourself:
 
 ```bash
-cd backend && python -m app.analyze_cli ../capture.har --target-match /api/orders
+cd backend && ../.venv/bin/python -m btests --list
+RT_BASE_URL=http://127.0.0.1:8080 RT_CAPTURE_DIR=../captures ../.venv/bin/python -m btests --only agenda --no-credentials
 ```
 
-## Layout
+| Case | Shape |
+|---|---|
+| `agenda` | CAS → Shibboleth SAML2 → ASP.NET, 13 hops, an HTML schedule page at the end |
+| `river-login` | a single-page app whose login is a JSON POST and whose answer is JSON |
+| `river-session` | two requests linked only by an identifier the browser generated |
+
+Adding a case means dropping a `.har` into `captures/` and copying the nearest
+file in `backend/btests/cases/`: the capture, the target, the expected tree and
+the page markers are declarations in that one file. The counts a case asserts are
+floors, not exact values — a re-capture of the same workflow took the agenda case
+from 356 to 482 requests while every structural fact held.
+
+## Project layout
 
 ```
 backend/app/
-  har.py          parsing and normalization (Firefox, Chrome, Charles, Fiddler…)
-  provenance.py   what each request consumes and each response produces
-  graph.py        edges, auth-seed detection, the chain, the required set, layout
-  search.py       field-aware filtering
-  store.py        persistence on the volume
-  replay.py       export a chain as a curl script or a .har
-  main.py         FastAPI app, serves the API and the built frontend
+  har.py           parsing and normalization (Firefox, Chrome, Charles, Fiddler…)
+  provenance.py    what each request consumes and each response produces
+  graph.py         edges, auth-seed detection, the chain, the required set, layout
+  search.py        field-aware filtering
+  store.py         persistence on the volume
+  replay.py        export a chain as a curl script or a .har
+  selftest.py      the self-check behind /api/health
+  config.py        environment variables
+  analyze_cli.py   command-line analysis
+  main.py          FastAPI app; serves the API and the built frontend
+backend/btests/    tests métiers harness
+  case.py          what a case declares; stages.py expands it
+  redact.py        obfuscation, and the audit that proves it worked
+  cases/           one file per workflow — the only site-specific code
+backend/tests/     unit tests and synthetic fixtures
+captures/          real captures (gitignored)
 frontend/src/
+  App.tsx                       shell, selection history, phone pane switcher
+  useMedia.ts                   the phone breakpoint, for behaviour that depends on it
   components/Timeline.tsx       waterfall, windowed for large captures
-  components/RequestTree.tsx    the DAG, via React Flow; also places edge labels
-  components/ProvenanceEdge.tsx one edge and its label chip
-  components/CriticalPath.tsx   the numbered chain with reasons — the main readout
+  components/RequestTree.tsx    the DAG, via React Flow
+  components/CriticalPath.tsx   the numbered chain with reasons, and the exports
   components/Inspector.tsx      headers, cookies, params, body
-  components/Highlight.tsx      marks search hits in any text
   components/Guide.tsx          the in-app explanations
-  components/Logo.tsx           the mark, drawn from the same colour tokens
+  components/SessionBar.tsx     uploaded captures, with confirmed delete
+Dockerfile         web build → runtime → tests métiers runner
+compose.yml        the service (swarm-safe); compose.prod.yml adds restart
+compose.test.yml   tests métiers: the production image plus the runner
 ```
+
+## Troubleshooting
+
+**`413 Request Entity Too Large` on upload.** That wording comes from nginx: raise
+`client_max_body_size` in your proxy to match `MAX_UPLOAD_MB`. The app's own
+limit answers `413 Content Too Large` instead.
+
+**The tree differs between two instances.** Compare `/api/diagnostics` on both
+(see [Checking which build you are running](#checking-which-build-you-are-running)).
+If the build does not change after a rebuild, the container is not running the
+image you built: `docker compose down -v && docker compose build --no-cache && docker compose up`.
+
+**"Copy as curl script" is refused.** The browser blocks clipboard access outside
+`https` or `localhost`; the button falls back to a legacy copy, and
+**Download .sh** always works.
+
+**A replay step reports `curl exited 56`.** The server closed TLS without a
+close_notify, which OpenSSL 3 treats as an error. The step line says whether a
+status and body arrived anyway; when they did, nothing is missing.
+
+**The chain has no login.** The capture started from a signed-in session. Clear
+the site's cookies, then capture from the sign-in page onwards — the Guide's
+*Capturing a good .har* tab walks through it.
