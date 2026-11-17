@@ -154,6 +154,8 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [goBack]);
 
+  const leaks = session?.meta.credentialLeaks ?? [];
+
   const signalWarning = useMemo(() => {
     const signals = session?.meta.signals;
     if (!signals) return null;
@@ -246,6 +248,29 @@ export default function App() {
       )}
       {error && <div className="banner error">{error}</div>}
       {signalWarning && <div className="banner">{signalWarning}</div>}
+      {leaks.length > 0 && (
+        <div className="banner error leak-warning">
+          <div>
+            <strong>
+              This capture contains what looks like a real password, in {leaks.length}{" "}
+              request{leaks.length === 1 ? "" : "s"}:
+            </strong>
+            <ul>
+              {leaks.map((leak) => (
+                <li key={`${leak.entry}:${leak.field}`}>
+                  #{leak.entry} {leak.method} {leak.host}
+                  {leak.path} — field <code>{leak.field}</code>
+                </li>
+              ))}
+            </ul>
+            Your browser did not scrub it when exporting, so anyone with this file can read
+            it, and so can anyone with a <code>.har</code> exported from it — those copy
+            requests as they are. Replay scripts never include it. If it is a password you
+            still use, change it; the capture is harmless after that. The value is not shown
+            here.
+          </div>
+        </div>
+      )}
 
       <Guide open={guide} onClose={() => setGuide(null)} />
 

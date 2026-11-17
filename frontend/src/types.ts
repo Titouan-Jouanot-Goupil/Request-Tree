@@ -43,6 +43,16 @@ export interface SessionMeta {
   creatorVersion?: string | null;
   browser?: string | null;
   pages: { id?: string; title?: string; startedDateTime?: string }[];
+  /** Requests whose fields look like a real password: where, never the value. */
+  credentialLeaks?: CredentialLeak[];
+}
+
+export interface CredentialLeak {
+  entry: number;
+  method: string;
+  host: string;
+  path: string;
+  field: string;
 }
 
 /** The slim row the timeline renders. Headers and bodies stay on the server. */

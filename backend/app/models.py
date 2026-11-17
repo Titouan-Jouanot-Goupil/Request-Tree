@@ -23,6 +23,8 @@ class SessionMeta(BaseModel):
     creatorVersion: str | None = None
     browser: str | None = None
     pages: list[dict] = []
+    #: Requests whose fields look like a real password: where, never the value.
+    credentialLeaks: list[dict] = []
 
 
 class SessionDetail(BaseModel):

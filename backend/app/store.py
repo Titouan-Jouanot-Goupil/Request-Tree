@@ -27,6 +27,7 @@ from pathlib import Path
 from . import har
 from .config import BODY_PREVIEW_KB, DATA_DIR, SESSION_RETENTION_DAYS
 from .graph import DependencyGraph
+from .leaks import credential_leaks
 
 _SAFE_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -124,6 +125,7 @@ def create(raw: bytes, filename: str) -> dict:
         "durationMs": max((e.offsetMs + e.timeMs for e in entries), default=0),
         "signals": graph.index.signals(entries),
         "seeds": [s.as_dict() for s in graph.seeds if s.is_auth][:50],
+        "credentialLeaks": credential_leaks(entry_payload),
         **log_meta,
     }
 
@@ -164,7 +166,14 @@ def meta(session_id: str) -> dict:
     path = _dir(session_id) / "meta.json"
     if not path.exists():
         raise SessionNotFound(session_id)
-    return _read_json(path)
+    payload = _read_json(path)
+    if "credentialLeaks" not in payload:
+        # Uploaded before this check existed. A capture already on the volume is
+        # exactly the one most likely to hold a password nobody noticed, so it
+        # is checked the first time it is opened, and the answer kept.
+        payload["credentialLeaks"] = credential_leaks(entries(session_id))
+        _write_json(path, payload)
+    return payload
 
 
 def entries(session_id: str) -> list[dict]:

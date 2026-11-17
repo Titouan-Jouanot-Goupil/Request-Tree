@@ -177,6 +177,13 @@ class _Bindings:
         # produced and that look tied to a session or a device. Not sent as
         # captured: empty unless the caller supplies one.
         self.untraced: list[tuple[str, str, str, int]] = []
+        # variable -> its percent-encoded twin, for requests that carried the
+        # value encoded (inside another URL's query, say)
+        self.encoded: dict[str, str] = {}
+        # literal -> the only steps it may be swapped in. Set for fixed values:
+        # a site's own URL appears in nearly every request, and swapping it
+        # wherever it appears rewrites requests that never depended on it.
+        self.scope_of: dict[str, set[int]] = {}
 
         taken: set[str] = set()
         seen_values: set[str] = set()
@@ -208,7 +215,13 @@ class _Bindings:
                             self.scoped.append(entry)
                         continue
 
-                    if len(value) < _MIN_SUBSTITUTION or value in seen_values:
+                    if len(value) < _MIN_SUBSTITUTION:
+                        continue
+                    if value in seen_values:
+                        # Already extracted; if it is scoped, this step uses it too.
+                        for literal in (raw, value):
+                            if literal in self.scope_of:
+                                self.scope_of[literal].add(step)
                         continue
 
                     if edge.kind == "client-value" and not _is_credential(name):
@@ -251,11 +264,20 @@ class _Bindings:
                         (variable, name, edge.meta.get("source") or "body", value)
                     )
                     # Both forms: the decoded value is what matched the response,
-                    # the raw form is what literally appears in the request.
+                    # the raw form is what literally appears in the request. When
+                    # the raw form is the value percent-encoded, it gets a twin
+                    # variable holding the live value encoded the same way.
                     available_after = self.position[parent]
-                    for literal in (raw, value):
+                    raw_variable = variable
+                    if raw and raw != value and urllib.parse.unquote(raw) == value:
+                        raw_variable = self.encoded.setdefault(
+                            variable, _var_name(f"{variable}_ENC", taken)
+                        )
+                    for literal, target in ((raw, raw_variable), (value, variable)):
                         if len(literal) >= _MIN_SUBSTITUTION:
-                            self.substitutions[literal] = (variable, available_after)
+                            self.substitutions[literal] = (target, available_after)
+                            if _is_fixed_value(value):
+                                self.scope_of.setdefault(literal, set()).add(step)
 
     def note_untraced(self, graph: DependencyGraph, spine: list[int]) -> None:
         """Find the values nothing produced, and stop sending them as captured.
@@ -328,7 +350,11 @@ class _Bindings:
         table = {
             literal: variable
             for literal, (variable, available_after) in self.substitutions.items()
-            if position is None or available_after < position
+            if position is None
+            or (
+                available_after < position
+                and (literal not in self.scope_of or position in self.scope_of[literal])
+            )
         }
         table.update(scoped)
         table.update(extra or {})
@@ -514,6 +540,10 @@ grab() {
     grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]|(^|[^A-Za-z0-9_])${name}[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_.-]" \
       "$file" 2>/dev/null && named=1
     value=$(sed -n "s/.*[?&]${name}=\([^&\"'[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    # A query parameter arrives percent-encoded -- `next=https%3A%2F%2F...`. The
+    # rest of this script works with the decoded value, as the capture did;
+    # where a request needs the encoded form, it re-encodes it explicitly.
+    [ -z "$value" ] || value="$(printf '%b' "${value//%/\\x}")"
     [ -n "$value" ] || value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*value=[\"']\([^\"']*\)[\"'][^>]*name=[\"']${name}[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
@@ -558,6 +588,21 @@ grab() {
   printf '%s' "$value"
 }
 MISSING_LIVE=0
+
+# Percent-encoding, byte by byte, for a request that carried a value inside
+# another URL. (`grab` decodes only `%XX`: a `+` in a token is far more often a
+# literal plus than an encoded space.)
+urlencode() {
+  local LC_ALL=C text="$1" out="" char index
+  for (( index = 0; index < ${#text}; index++ )); do
+    char="${text:index:1}"
+    case "$char" in
+      [A-Za-z0-9.~_-]) out+="$char" ;;
+      *) out+=$(printf '%%%02X' "'$char") ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 
 # The URL a redirect sends the next step to, read from the live response --
 # never the captured one. A redirect target is where session state rides along:
@@ -897,6 +942,18 @@ def _drop_unused_extractions(body: list[str]) -> list[str]:
     value that no step actually needed.
     """
     text = "\n".join(body)
+    twins = [
+        match.group(1)
+        for line in body
+        if (match := re.match(r'^([A-Z][A-Z0-9_]*)="\$\(urlencode ', line))
+    ]
+    unused_twins = {name for name in twins if f"${{{name}}}" not in text}
+    if unused_twins:
+        body = [
+            line for line in body
+            if not any(line.startswith(f"{name}=") for name in unused_twins)
+        ]
+        text = "\n".join(body)
     kept: list[str] = []
     skip_echo: str | None = None
     for line in body:
@@ -1150,6 +1207,9 @@ def as_curl_script(
                 f'{shlex.quote(kept)} {_env_name(name)})"   # from the {source}'
             )
             body.append(f'echo "  {variable}=${{{variable}}}"')
+            if variable in bindings.encoded:
+                twin = bindings.encoded[variable]
+                body.append(f'{twin}="$(urlencode "${{{variable}}}")"   # {name}, encoded')
         body.append("")
 
     body = _drop_unused_extractions(body)

@@ -1274,3 +1274,214 @@ def test_a_long_untraced_value_is_payload_and_still_sent():
     assert blob in script
     assert "RT_DEVICEFINGERPRINT" not in script
     assert 'body "deviceFingerprint"' in script.split("set -uo pipefail")[0]
+
+
+# ------------------------------- values carried inside other URLs, and their scope
+
+
+def _raw_query(url: str) -> list[dict]:
+    """queryString as Firefox records it: split, but left percent-encoded."""
+    query = url.partition("?")[2]
+    return [
+        {"name": part.partition("=")[0], "value": part.partition("=")[2]}
+        for part in query.split("&") if part
+    ]
+
+
+def _django_cas_capture(base: str) -> bytes:
+    """A Django site behind CAS, shaped like the one where this broke.
+
+    The site's own URL rides along, percent-encoded, in `next=` -- and every
+    page of the site starts with that same URL. The capture holds stale values.
+    """
+    from urllib.parse import quote
+
+    home = f"{base}/"
+    nxt = quote(home, safe="")
+
+    def entry(method, url, status, *, location=None, body="", post=None, cookie=None,
+              sends=None):
+        headers = [{"name": "Location", "value": location}] if location else []
+        if cookie:
+            headers.append({"name": "Set-Cookie", "value": cookie})
+        request = {
+            "method": method, "url": url, "httpVersion": "HTTP/1.1", "headers": [],
+            "cookies": [{"name": "sessionid", "value": sends}] if sends else [],
+            "queryString": _raw_query(url), "headersSize": -1, "bodySize": -1,
+        }
+        if post:
+            request["headers"] = [{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}]
+            request["postData"] = {"mimeType": "application/x-www-form-urlencoded",
+                                   "text": "&".join(f"{k}={v}" for k, v in post),
+                                   "params": [{"name": k, "value": v} for k, v in post]}
+        return {
+            "startedDateTime": "2026-11-17T10:00:00.000+01:00", "time": 5, "request": request,
+            "response": {
+                "status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+                "headers": headers, "cookies": [],
+                "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                "redirectURL": location or "", "headersSize": -1, "bodySize": -1,
+            },
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    login = f"{base}/accounts/login/?next={nxt}"
+    cas = f"{base}/cas/login?service={quote(login, safe='')}"
+    back = f"{base}/accounts/login/?next={nxt}&ticket=ST-stale-6918490-BKETYhtQ2wJJ"
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"}, "pages": [],
+        "entries": [
+            entry("GET", home, 302, location=login),
+            entry("GET", login, 302, location=cas),
+            entry("GET", cas, 200,
+                  body='<form><input name="execution" value="EXEC-stale-9f3a1b7c4d2e8f06a1"></form>'),
+            entry("POST", cas, 302, location=back,
+                  post=[("username", "someone"), ("password", "x"),
+                        ("execution", "EXEC-stale-9f3a1b7c4d2e8f06a1")]),
+            entry("GET", back, 302, location=home, cookie="sessionid=stale-session; Path=/"),
+            entry("GET", home, 200, body="<html>home</html>", sends="stale-session"),
+            entry("GET", f"{base}/etudiants/", 200, body="<html>your absences</html>",
+                  sends="stale-session"),
+        ]}}).encode()
+
+
+@needs_bash
+def test_grab_decodes_a_value_read_from_a_query_string(load, tmp_path):
+    """`next=https%3A%2F%2F...` is a URL; the encoding belongs to the query."""
+    value, _ = grab(load, tmp_path, "next", "''",
+                    headers="Location: https://site.test/accounts/login/?next=https%3A%2F%2Fsite.test%2F&ticket=ST-1\r\n")
+    assert value == "https://site.test/"
+
+
+def test_a_fixed_value_is_swapped_only_in_the_requests_that_depend_on_it():
+    """The site's own URL is in nearly every request; most never depended on it.
+
+    The real failure: `next` carried the site's base URL, the script extracted
+    it, and every later page was rebuilt as `${NEXT}etudiants/` -- from a
+    variable those pages had nothing to do with.
+    """
+    script = _script_for(_django_cas_capture("https://site.test"), 6)
+    urls = [line for line in script.splitlines() if re.match(r"URL_\d+=", line)]
+    assert re.fullmatch(r"URL_\d+=https://site\.test/etudiants/", urls[-1]), urls[-1]
+    assert "${NEXT}" not in script
+
+
+def test_a_value_carried_encoded_gets_an_encoded_twin():
+    """Where a request held a value percent-encoded, it gets it encoded again."""
+    from urllib.parse import quote
+
+    token = "rt-9f3a/1b7c+4d2e=8f06"   # reserved characters, so encoding shows
+    raw = quote(token, safe="")
+
+    def entry(url, body=""):
+        return {
+            "startedDateTime": "2026-11-17T10:00:00.000+01:00", "time": 5,
+            "request": {"method": "GET", "url": url, "httpVersion": "HTTP/1.1", "headers": [],
+                        "cookies": [], "queryString": _raw_query(url),
+                        "headersSize": -1, "bodySize": -1},
+            "response": {"status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+                         "headers": [], "cookies": [],
+                         "content": {"size": len(body), "mimeType": "application/json", "text": body},
+                         "redirectURL": "", "headersSize": -1, "bodySize": -1},
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }
+
+    capture = json.dumps({"log": {"version": "1.2", "creator": {"name": "s"}, "pages": [], "entries": [
+        entry("https://app.test/start", json.dumps({"relay": token})),
+        entry(f"https://app.test/cb?relay={raw}"),
+    ]}}).encode()
+    script = _script_for(capture, 1)
+    assert 'RELAY_ENC="$(urlencode "${RELAY}")"' in script
+    assert "relay=${RELAY_ENC}" in script
+    assert raw not in script and token not in script
+
+
+@needs_bash
+def test_urlencode_matches_what_the_browser_sent(tmp_path):
+    from app import replay as module
+    helper = re.search(r"^urlencode\(\) \{.*?^\}", module._GRAB, re.M | re.S).group(0)
+    probe = tmp_path / "enc.sh"
+    probe.write_text(f"{helper}\nurlencode \"$1\"\n")
+    done = subprocess.run([BASH, str(probe), "https://site.test/a b?x=1&é"],
+                          capture_output=True, text=True)
+    from urllib.parse import quote
+    assert done.stdout == quote("https://site.test/a b?x=1&é", safe="-._~")
+
+
+@needs_bash
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs curl")
+def test_the_django_cas_flow_replays_to_the_page_behind_the_login(tmp_path):
+    """The bug end to end: `curl: (3) URL rejected: Bad hostname` on every page
+    after the login, against a stand-in that issues fresh values every run."""
+    import secrets
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, quote, urlsplit
+
+    fresh = {"exec": "EXEC-" + secrets.token_hex(12), "ticket": "ST-" + secrets.token_hex(12),
+             "session": secrets.token_hex(16)}
+    hits: list[str] = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body=b"", headers=()):
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def signed_in(self):
+            return f"sessionid={fresh['session']}" in (self.headers.get("Cookie") or "")
+
+        def do_GET(self):
+            hits.append(self.path)
+            base = f"http://{self.headers['Host']}"
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            nxt = quote(f"{base}/", safe="")
+            if url.path == "/" and not self.signed_in():
+                return self.reply(302, headers=[("Location", f"/accounts/login/?next={nxt}")])
+            if url.path == "/accounts/login/" and "ticket" not in query:
+                service = quote(f"{base}/accounts/login/?next={nxt}", safe="")
+                return self.reply(302, headers=[("Location", f"{base}/cas/login?service={service}")])
+            if url.path == "/accounts/login/":
+                ok = query["ticket"][0] == fresh["ticket"]
+                return self.reply(302 if ok else 403, headers=[
+                    ("Location", query["next"][0]),
+                    ("Set-Cookie", f"sessionid={fresh['session']}; Path=/"),
+                ] if ok else [])
+            if url.path == "/cas/login":
+                body = f'<form><input name="execution" value="{fresh["exec"]}"></form>'
+                return self.reply(200, body.encode())
+            if url.path in ("/", "/etudiants/") and self.signed_in():
+                return self.reply(200, b"<html>your absences</html>")
+            return self.reply(403)
+
+        def do_POST(self):
+            base = f"http://{self.headers['Host']}"
+            form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            service = parse_qs(urlsplit(self.path).query)["service"][0]
+            if form.get("execution", [""])[0] != fresh["exec"]:
+                return self.reply(403)
+            return self.reply(302, headers=[("Location", f"{service}&ticket={fresh['ticket']}")])
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        path = tmp_path / "chain.sh"
+        path.write_text(_script_for(_django_cas_capture(base), 6))
+        done = subprocess.run(
+            [BASH, str(path)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "TMPDIR": str(tmp_path), "RT_USERNAME": "u", "RT_PASSWORD": "p"},
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert "Bad hostname" not in done.stderr, done.stderr
+    assert re.search(r"step \d+: HTTP 200 GET /etudiants/", done.stdout), done.stdout + done.stderr
+    assert "/etudiants/" in hits

@@ -245,6 +245,16 @@ Entries are copied verbatim and kept in capture order, so an export reopens in
 this tool, in a browser's network panel, or in any HAR viewer; re-importing one
 reproduces the same chain.
 
+### Passwords left in a capture
+
+Browsers usually scrub password fields when they export a `.har`, but not
+always. When a capture holds what looks like a real password — a password field
+that isn't a placeholder, or `Authorization: Basic` — a red banner names each
+request and field, and never shows the value. Captures uploaded before this
+check get it the first time they are opened. Replay scripts never carry the
+password; `.har` exports do, since they copy requests as they are. If it is a
+password you still use, change it, and the capture is harmless after that.
+
 ### On a phone
 
 Below 760 px the two-pane layout cannot work — the left pane alone needs 380 px —
@@ -302,6 +312,12 @@ as a fallback or in a comment.
   place, and names the variable (`RT_TICKET` here) to supply one by hand. Only
   fixed values — a URL, a name the site chose such as `SAMLv2ProviderConfiguration`
   — fall back to the captured one, since they are the same for everyone.
+
+  A value read from a query string is decoded (`next=https%3A%2F%2F…` becomes a
+  URL), and where a request carried it encoded inside another URL, the script
+  re-encodes it there. A fixed value is only swapped into the requests that
+  depend on it: a site's own address appears in nearly every request, and
+  swapping it everywhere would rebuild pages that never depended on it.
 - **Short ids are read live too.** An account or group number like `groupe=843`
   is too short to trace by value, so it is traced by name: to the earlier
   response that assigns it (`var IdGroupe = 843;`). The script reads it from

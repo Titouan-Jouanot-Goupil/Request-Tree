@@ -387,3 +387,74 @@ def test_the_apps_own_size_limit_answers_with_json(client, monkeypatch):
     assert response.status_code == 413
     assert response.headers["content-type"].startswith("application/json")
     assert "MAX_UPLOAD_MB" in response.json()["detail"]
+
+
+def _capture_with_login(password: str) -> bytes:
+    """One CAS sign-in, its password field holding ``password``."""
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"}, "pages": [],
+        "entries": [{
+            "startedDateTime": "2026-11-17T10:00:00.000+01:00", "time": 5,
+            "request": {
+                "method": "POST", "url": "https://cas.test/cas/login", "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}],
+                "cookies": [], "queryString": [], "headersSize": -1, "bodySize": -1,
+                "postData": {"mimeType": "application/x-www-form-urlencoded",
+                             "text": f"username=someone&password={password}",
+                             "params": [{"name": "username", "value": "someone"},
+                                        {"name": "password", "value": password}]},
+            },
+            "response": {"status": 302, "statusText": "", "httpVersion": "HTTP/1.1",
+                         "headers": [], "cookies": [],
+                         "content": {"size": 0, "mimeType": "text/html", "text": ""},
+                         "redirectURL": "", "headersSize": -1, "bodySize": -1},
+            "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2},
+        }]}}).encode()
+
+
+def test_uploading_a_capture_with_a_real_password_warns_without_showing_it(client):
+    """Browsers usually scrub password fields on export. Not always.
+
+    A real capture once arrived with the password in both of its CAS sign-ins.
+    The upload has to say so -- naming the request and the field, and never the
+    value, which would only put it on another screen.
+    """
+    secret = "S3cret-not-scrubbed-9f3a"
+    created = client.post(
+        "/api/sessions", files={"file": ("login.har", _capture_with_login(secret), "application/json")}
+    )
+    assert created.status_code == 201
+    leaks = created.json()["credentialLeaks"]
+    assert leaks == [{"entry": 0, "method": "POST", "host": "cas.test",
+                      "path": "/cas/login", "field": "password"}]
+    for response in (created, client.get("/api/sessions"),
+                     client.get(f"/api/sessions/{created.json()['id']}")):
+        meta = response.json()
+        meta = meta["meta"] if "meta" in meta else meta
+        assert secret not in json.dumps(meta)
+
+
+def test_a_scrubbed_password_raises_no_warning(client):
+    for placeholder in ("PLACEHOLDER_PASSWORD", "", "********", "[REDACTED]"):
+        created = client.post(
+            "/api/sessions",
+            files={"file": ("login.har", _capture_with_login(placeholder), "application/json")},
+        )
+        assert created.json()["credentialLeaks"] == [], placeholder
+
+
+def test_a_session_uploaded_before_the_check_is_checked_when_opened(client):
+    """The notes capture was already on the volume when this check was added."""
+    from app import store
+
+    created = client.post(
+        "/api/sessions",
+        files={"file": ("old.har", _capture_with_login("still-real-password-1"), "application/json")},
+    ).json()
+    path = store._dir(created["id"]) / "meta.json"
+    old = json.loads(path.read_text())
+    del old["credentialLeaks"]
+    path.write_text(json.dumps(old))
+
+    opened = client.get(f"/api/sessions/{created['id']}").json()["meta"]
+    assert [leak["field"] for leak in opened["credentialLeaks"]] == ["password"]
+    assert "credentialLeaks" in json.loads(path.read_text()), "the answer is kept"
