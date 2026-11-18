@@ -16,6 +16,7 @@ import getpass
 import os
 import re
 import sys
+import textwrap
 
 #: Variables whose value should be echoed as it is typed. A username is not a
 #: secret and getting it wrong wastes a whole run against a remote server.
@@ -35,8 +36,20 @@ def describe(variable: str) -> str:
     return variable.removeprefix("RT_").lower()
 
 
-def collect(variables: list[str], *, allow_prompt: bool = True, out=None) -> dict[str, str]:
+def collect(
+    variables: list[str],
+    *,
+    allow_prompt: bool = True,
+    out=None,
+    explanations: dict[str, str] | None = None,
+    purpose: str | None = None,
+) -> dict[str, str]:
     """Values for ``variables``, from the environment or from the terminal.
+
+    ``explanations`` is what the generated script says goes in each variable --
+    which site, which sign-in page, which field -- and it is shown before each
+    question: "password" alone does not say *which* password, and a capture can
+    sign in to several sites. ``purpose`` is the page the run is trying to reach.
 
     Raises :class:`NoCredentials` rather than guessing: a run that silently
     substitutes an empty password produces a login page and a confusing pile of
@@ -74,8 +87,20 @@ def collect(variables: list[str], *, allow_prompt: bool = True, out=None) -> dic
         file=out,
         flush=True,
     )
+    if purpose:
+        print(f"  This run signs in to reach {purpose}\n", file=out, flush=True)
+    explanations = explanations or {}
+    # The account before its password, as on every sign-in form.
+    missing.sort(key=lambda variable: not _VISIBLE.search(variable))
     for variable in missing:
         field = describe(variable)
+        if variable in explanations:
+            text = f"{variable}: {explanations[variable]}"
+            # Never at a hyphen: `cas.imtbs-tsp.eu` split over two lines is no
+            # longer an address anyone can recognise or paste.
+            print(textwrap.fill(text, 76, initial_indent="  ", subsequent_indent="    ",
+                                break_on_hyphens=False, break_long_words=False),
+                  file=out, flush=True)
         for attempt in range(3):
             if _VISIBLE.search(variable):
                 value = input(f"  {field}: ").strip()
@@ -83,6 +108,7 @@ def collect(variables: list[str], *, allow_prompt: bool = True, out=None) -> dic
                 value = getpass.getpass(f"  {field} (hidden): ").strip()
             if value:
                 values[variable] = value
+                print("", file=out, flush=True)
                 break
             print(
                 f"  {field} cannot be empty -- the script rejects an empty value "

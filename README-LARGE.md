@@ -365,8 +365,9 @@ set and it explains every value and stops, having sent nothing:
 
 ```
 missing: RT_USERNAME
-      the account name you sign in to cas.example.org with
-      -- field "username", sent at step 7.
+      the account name you sign in to cas.example.org with -- the sign-in
+      form at https://cas.example.org/cas/login (field "username", sent at
+      step 7). Normally the one you would type into that page yourself.
 
 2 value(s) missing. Supply them on the command line:
 
@@ -496,6 +497,11 @@ The server is `request-tree:latest` unmodified; the runner is a third Dockerfile
 stage built `FROM` it, adding only curl and the harness. Production never runs
 these. Captures go in `captures/` (see the README there); a case whose capture is
 absent skips.
+
+Before asking for a value, the runner shows what the script itself says
+goes in it — the site, the sign-in page's address, the field, and which account a
+password goes with — and the page the run is trying to reach. A capture can sign
+in to several sites, so "password" alone is not enough.
 
 The output is one redacted transcript, written to be read and pasted: every call
 with its status and timing, every check with the value found beside the value

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import secrets
 import shutil
 import subprocess
@@ -48,6 +49,20 @@ _CURL_FAILED = re.compile(r"^step (\d+): (curl exited \d+ .*)$", re.M)
 #: between a credential and a minted identifier, and this is the single list the
 #: script itself acts on.
 _REQUIRED_VAR = re.compile(r"^need (RT_[A-Z0-9_]+)", re.M)
+#: The same lines with their explanation -- shell-quoted, possibly over several
+#: lines -- which is what the operator is shown before being asked.
+_NEED_LINE = re.compile(r"""^need (RT_[A-Z0-9_]+) ((?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s'"])+)""", re.M)
+
+
+def need_explanations(script: str) -> dict[str, str]:
+    """``RT_X -> what goes in it``, as the script itself explains it."""
+    explained: dict[str, str] = {}
+    for variable, quoted in _NEED_LINE.findall(script):
+        try:
+            explained[variable] = " ".join(shlex.split(quoted))
+        except ValueError:
+            continue
+    return explained
 #: What the script prints for each input it needs and was not given.
 _MISSING_INPUT = re.compile(r"^missing: (RT_[A-Z0-9_]+)", re.M)
 #: `${RT_X:-captured}` -- the script carrying a value it should be given. There
@@ -177,6 +192,9 @@ def analyse(context, case: CaptureCase) -> None:
     row = next(entry for entry in detail["entries"] if entry["id"] == target)
     report.check(PASS, f"target resolved by path == {case.target.path}", f"#{target}")
     report.field("url", row["url"])
+    # Scheme, host and path: enough to say what the run is for. A query string
+    # or a `;jsessionid=` may hold a ticket, so neither goes to the terminal.
+    context.state["target_url"] = re.split(r"[?;#]", row["url"], maxsplit=1)[0]
     report.field("status", f"{row['method']} {row['status']} {row.get('mimeType')}")
 
     view = client.graph(meta["id"], target).json()
@@ -366,6 +384,8 @@ def replay(context, case: CaptureCase) -> None:
         credentials = prompt.collect(
             [v for v in variables if v not in generated],
             allow_prompt=context.allow_prompt,
+            explanations=need_explanations(script),
+            purpose=context.state.get("target_url"),
         )
     except prompt.NoCredentials as error:
         raise context.Skip(str(error)) from None

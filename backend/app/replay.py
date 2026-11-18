@@ -882,19 +882,47 @@ def _sent_at(uses: list[tuple[int, str]]) -> str:
     return f"sent at {plural} {_listed(steps)}"
 
 
-def _explain_credential(name: str, uses: list[tuple[int, str]]) -> str:
-    """What to put in a credential variable."""
-    hosts = _listed([host for _, host in uses])
+def _sign_in_page(entry) -> str:
+    """Where a person would type these credentials: the page the form is on.
+
+    The Referer of the POST is that page; without one, the address the form
+    posts to. Scheme, host and path only -- a query string or a `;jsessionid=`
+    carries flow ids and sessions, which help nobody find the page and should
+    not be printed.
+    """
+    referer = next(
+        (h.get("value") or "" for h in entry.reqHeaders
+         if (h.get("name") or "").lower() == "referer"),
+        "",
+    )
+    split = urllib.parse.urlsplit(referer or entry.url)
+    if not split.netloc:
+        split = urllib.parse.urlsplit(entry.url)
+    path = split.path.split(";", 1)[0] or "/"   # `;jsessionid=` is a session
+    return f"{split.scheme}://{split.netloc}{path}"
+
+
+def _explain_credential(
+    name: str, uses: list[tuple[int, str, str]], partner: str | None = None
+) -> str:
+    """What to put in a credential variable -- which account, on which site."""
+    hosts = _listed([host for _, host, _ in uses])
+    pages = _listed([page for _, _, page in uses])
+    sent = _sent_at([(step, host) for step, host, _ in uses])
     if CREDENTIAL_PARAM.search(name):
         return _wrap([
-            f'the password for that account -- field "{name}", {_sent_at(uses)}.',
-            "The browser scrubbed this field when it exported the capture, so there is "
-            "no captured value to fall back on even if one were wanted.",
+            f"the password you sign in to {hosts} with -- the sign-in form at "
+            f'{pages} (field "{name}", {sent}).',
+            (f"It goes with {partner}: the same account. " if partner else "")
+            + "To be sure it is the right one, open that address in a browser and "
+            "sign in there by hand.",
+            "No script carries a password, even when the capture still holds one, so "
+            "it is always asked for.",
         ])
     return _wrap([
-        f"the account name you sign in to {hosts} with "
-        f'-- field "{name}", {_sent_at(uses)}.',
-        "Normally the one you would type into that site yourself.",
+        f"the account name you sign in to {hosts} with -- the sign-in form at "
+        f'{pages} (field "{name}", {sent}).',
+        "Normally the one you would type into that page yourself.",
     ])
 
 
@@ -961,13 +989,22 @@ def input_notes(graph, steps: list[int], bindings: _Bindings) -> list[tuple[str,
     # requests rather than just the first one. A capture that signs in to two
     # CAS instances sends the same credentials to both, and saying so is the
     # difference between a useful note and a confusing one.
-    uses: dict[str, list[tuple[int, str]]] = {}
+    uses: dict[str, list[tuple[int, str, str]]] = {}
+    #: the other credential posted alongside, so a password names its username
+    partners: dict[str, str] = {}
     for position, node in enumerate(steps):
         entry = graph.entries[node]
+        posted = [_env_name(p["name"]) for p in entry.postParams if _is_credential(p["name"])]
         for param in entry.postParams:
             name = param["name"]
             if _is_credential(name):
-                uses.setdefault(_env_name(name), []).append((position + 1, entry.host))
+                variable = _env_name(name)
+                uses.setdefault(variable, []).append(
+                    (position + 1, entry.host, _sign_in_page(entry))
+                )
+                other = [v for v in posted if v != variable]
+                if other:
+                    partners.setdefault(variable, other[0])
 
     notes: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -980,7 +1017,9 @@ def input_notes(graph, steps: list[int], bindings: _Bindings) -> list[tuple[str,
             if variable in seen:
                 continue
             seen.add(variable)
-            notes.append((variable, _explain_credential(name, uses[variable])))
+            notes.append((
+                variable, _explain_credential(name, uses[variable], partners.get(variable))
+            ))
 
     for variable, name, value, step in bindings.minted:
         if variable in seen:

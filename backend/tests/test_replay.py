@@ -648,7 +648,24 @@ def test_credentials_are_lifted_out_of_a_json_body(load):
     # And the script still refuses to start without them, explaining each.
     assert "need RT_USERNAME " in script and "need RT_PASSWORD " in script
     assert "the account name you sign in to" in script
-    assert "scrubbed this field" in script
+    assert "always asked for" in script
+    # Which password: the site, the sign-in page, the field, and its account.
+    flat = " ".join(script.split())   # explanations are wrapped
+    assert "the password you sign in to api.test with" in flat
+    assert "the sign-in form at https://api.test/login" in flat
+    assert "It goes with RT_USERNAME" in flat
+
+
+def test_the_sign_in_page_is_named_without_its_query():
+    """The page a person would type into -- the Referer -- minus any flow id."""
+    from types import SimpleNamespace
+
+    entry = SimpleNamespace(
+        url="https://cas.test/cas/login?service=x",
+        reqHeaders=[{"name": "Referer",
+                     "value": "https://cas.test/cas/login;jsessionid=ABC?execution=e1s1"}],
+    )
+    assert replay._sign_in_page(entry) == "https://cas.test/cas/login"
 
 
 def _minted_capture() -> bytes:
