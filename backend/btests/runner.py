@@ -51,6 +51,10 @@ class Context:
         self.timeout = float(settings["timeout"])
         self.allow_prompt = settings["allow_prompt"]
         self.state: dict = {}
+        #: Credentials typed earlier in this run, with the sign-in hosts they were
+        #: typed for, so the next case signing in at the same place does not ask
+        #: again. Memory only, like everything prompted: gone when the run ends.
+        self.answers: dict[str, tuple[str, frozenset[str]]] = {}
         #: Failures in the stage currently running: (label, detail, blame).
         self.failures: list[tuple[str, str, str]] = []
 

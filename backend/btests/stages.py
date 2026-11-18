@@ -54,6 +54,17 @@ _REQUIRED_VAR = re.compile(r"^need (RT_[A-Z0-9_]+)", re.M)
 _NEED_LINE = re.compile(r"""^need (RT_[A-Z0-9_]+) ((?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s'"])+)""", re.M)
 
 
+def _sign_in_hosts(explanation: str) -> frozenset[str]:
+    """The hosts of the sign-in pages an explanation names."""
+    return frozenset(re.findall(r"https?://([^/\s]+)/", explanation))
+
+
+def _is_account(variable: str) -> bool:
+    """An account name or its password -- the only values reused across cases."""
+    field = prompt.describe(variable)
+    return bool(CREDENTIAL_PARAM.search(field) or IDENTITY_PARAM.search(field))
+
+
 def need_explanations(script: str) -> dict[str, str]:
     """``RT_X -> what goes in it``, as the script itself explains it."""
     explained: dict[str, str] = {}
@@ -406,15 +417,40 @@ def replay(context, case: CaptureCase) -> None:
             "the script refuses to carry one, and a reused identifier would stay "
             "valid after the run",
         )
+    explanations = need_explanations(script)
+    wanted = [v for v in variables if v not in generated]
+    # The same account signing in at the same place is asked for once a run.
+    # Only an account and its password, and only where this case signs in at a
+    # host it was typed for: a password is never sent somewhere it was not meant
+    # for just because two forms both call the field "password".
+    reused: dict[str, str] = {}
+    for variable in wanted:
+        hosts = _sign_in_hosts(explanations.get(variable, ""))
+        known = context.answers.get(variable)
+        if known and _is_account(variable) and hosts & known[1]:
+            reused[variable] = known[0]
+    if reused:
+        shared = sorted({host for v in reused for host in context.answers[v][1]
+                         if host in _sign_in_hosts(explanations.get(v, ""))})
+        report.check(
+            PASS,
+            f"{', '.join(sorted(reused))} reused from earlier in this run",
+            f"same sign-in at {', '.join(shared)}; not asked again",
+        )
     try:
         credentials = prompt.collect(
-            [v for v in variables if v not in generated],
+            [v for v in wanted if v not in reused],
             allow_prompt=context.allow_prompt,
-            explanations=need_explanations(script),
+            explanations=explanations,
             purpose=context.state.get("target_url"),
         )
     except prompt.NoCredentials as error:
         raise context.Skip(str(error)) from None
+    for variable, value in credentials.items():
+        hosts = _sign_in_hosts(explanations.get(variable, ""))
+        if _is_account(variable) and hosts:
+            context.answers[variable] = (value, hosts)
+    credentials.update(reused)
     credentials.update(generated)
     for value in credentials.values():
         context.redact.literal(value, "supplied")

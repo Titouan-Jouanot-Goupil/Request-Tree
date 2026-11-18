@@ -730,3 +730,41 @@ def test_moodle_session_key_never_reaches_the_transcript():
                  '"sesskey":"WQ4IGGANvC"'):
         out = redact(line)
         assert "Z1aWBDjavD" not in out and "WQ4IGGANvC" not in out, out
+
+
+@pytest.mark.skipif(not (BASH and CURL), reason="needs bash and curl to run a replay")
+def test_the_same_account_is_asked_for_once_a_run(context, site, monkeypatch):
+    """Four cases signing in at the same CAS should not mean typing it four times."""
+    import builtins
+
+    from btests import prompt
+
+    asked: list[str] = []
+    monkeypatch.setattr(prompt, "interactive", lambda: True)
+    monkeypatch.setattr(builtins, "input", lambda q: asked.append(q) or SUPPLIED_USER)
+    monkeypatch.setattr(prompt.getpass, "getpass", lambda q: asked.append(q) or SUPPLIED_PASSWORD)
+    monkeypatch.delenv("RT_USERNAME", raising=False)
+    monkeypatch.delenv("RT_PASSWORD", raising=False)
+    context.allow_prompt = True
+
+    for name in ("first.har", "second.har"):
+        case = write_capture(context, site, name=name)
+        stages.analyse(context, case)
+        stages.generate(context, case)
+        stages.replay(context, case)
+        assert context.failures == [], context.failures
+
+    assert len(asked) == 2, asked                     # username and password, once
+    assert Site.received["password"] == SUPPLIED_PASSWORD
+    assert "reused from earlier in this run" in context.report.full_text()
+    assert SUPPLIED_PASSWORD not in context.report.full_text()
+
+    # Somewhere else entirely: the password typed for this site is not offered.
+    host = next(iter(context.answers["RT_PASSWORD"][1]))
+    context.answers = {v: (value, frozenset({"elsewhere.test"}))
+                       for v, (value, _) in context.answers.items()}
+    case = write_capture(context, site, name="third.har")
+    stages.analyse(context, case)
+    stages.generate(context, case)
+    stages.replay(context, case)
+    assert len(asked) == 4, (host, asked)

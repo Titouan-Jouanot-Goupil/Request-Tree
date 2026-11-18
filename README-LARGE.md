@@ -516,6 +516,11 @@ goes in it — the site, the sign-in page's address, the field, and which accoun
 password goes with — and the page the run is trying to reach. A capture can sign
 in to several sites, so "password" alone is not enough.
 
+Each account is asked for once a run: a later case that signs in at one of the
+same sign-in hosts reuses what you typed, and says so in the transcript. A case
+that signs in somewhere else asks again — a password is never sent to a site it
+was not typed for. Nothing is kept after the run.
+
 The output is one redacted transcript, written to be read and pasted: every call
 with its status and timing, every check with the value found beside the value
 expected, the chain, and the full replay log. Secrets become
