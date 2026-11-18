@@ -330,6 +330,14 @@ as a fallback or in a comment.
   two requests by different routes — a SAML `RelayState` linked from a login page
   and also written into the IdP's form. Each request takes it from the response
   it actually depends on, not from whichever extraction came last.
+- **An option chosen among several stays the one chosen.** A login page listing
+  fifteen institutions has fifteen `idp=` links; reading the first would sign
+  you in at somebody else's university. When the captured page offered several
+  values for a name, the script carries the one picked in the capture — an
+  option the page shows everyone, not a session value — and sends it only if
+  the live page still offers it. Otherwise it lists what is offered and asks
+  for one (`RT_IDP=...`), which also lets you pick another. Names that carry
+  session state (`ticket`, `token`, `csrf`, `SAML…`, …) never count as choices.
 - **A step whose URL comes out empty is skipped**, with a one-line message,
   rather than calling curl with a blank argument; the notes above it say which
   value could not be read.

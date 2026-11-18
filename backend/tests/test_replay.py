@@ -124,9 +124,10 @@ def test_grab_extracts_from_the_three_response_shapes(load, tmp_path):
 
 def grab_helper(load):
     script, *_ = script_for(load, "saml.har", "/portal/Agenda.aspx")
-    helper = re.search(r"^grab\(\) \{.*?^\}", script, re.M | re.S)
-    assert helper, "the script must define the grab helper"
-    return helper.group(0)
+    helpers = [re.search(rf"^{name}\(\) \{{.*?^\}}", script, re.M | re.S)
+               for name in ("grab", "pick", "skipped")]
+    assert all(helpers), "the script must define grab, pick and skipped"
+    return "MISSING_LIVE=0\n" + "\n".join(helper.group(0) for helper in helpers)
 
 
 def grab(load, tmp_path, name, fallback, *, body="", headers=""):
@@ -1493,6 +1494,18 @@ def test_the_django_cas_flow_replays_to_the_page_behind_the_login(tmp_path):
 IDP_HASH = "0123456789abcdef0123456789abcdef"
 
 
+#: Other institutions on the same login page. The capture picked none of them.
+OTHER_IDPS = ("6463c2922421f7adc4151fc657e5c78b", "f96d8fe7d00a51089948bde71d6f9cc2")
+
+
+def _idp_links(base: str, hashes) -> str:
+    return "".join(
+        f'<a class="btn" href="{base}/auth/saml2/login.php?wants=x&amp;idp={h}&amp;passive=off">'
+        f"Log in with {h[:4]}</a>"
+        for h in hashes
+    )
+
+
 def _moodle_capture(base: str) -> bytes:
     """Moodle's SAML login, as it broke.
 
@@ -1529,8 +1542,9 @@ def _moodle_capture(base: str) -> bytes:
             f'<input type="hidden" name="RelayState" value="{escaped}">'
             f'<input type="hidden" name="SAMLResponse" value="PD94bWwgdmVyc2lvbj0iMS4wIj8-stale"></form>')
     return json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"}, "pages": [], "entries": [
+        # Someone else's university first: the capture clicked the third link.
         entry("GET", f"{base}/login/index.php", 200,
-              body=f'<a class="btn" href="{escaped}">Log in with IP Paris</a>'),
+              body=_idp_links(base, OTHER_IDPS) + f'<a class="btn" href="{escaped}">Log in with IP Paris</a>'),
         entry("GET", sp_login, 303, location=sso),
         entry("GET", sso, 200, body=form),
         entry("POST", f"{base}/acs", 303, location=f"{base}/my/",
@@ -1590,8 +1604,13 @@ def test_the_moodle_saml_flow_replays_to_the_courses_page(tmp_path):
             query = parse_qs(url.query)
             sp_login = f"{base}/auth/saml2/login.php?wants=x&idp={IDP_HASH}&passive=off"
             if url.path == "/login/index.php":
+                # Live, the options come in another order, the chosen one between.
                 link = html_module.escape(sp_login)
-                return self.reply(200, f'<a href="{link}">Log in</a>'.encode())
+                return self.reply(200, (_idp_links(base, OTHER_IDPS[1:]) + f'<a href="{link}">Log in</a>'
+                                        + _idp_links(base, OTHER_IDPS[:1])).encode())
+            if url.path == "/auth/saml2/login.php" and query.get("idp") != [IDP_HASH]:
+                # Another institution's own login page: a dead end for this account.
+                return self.reply(200, b'<form><input name="j_username"></form>')
             if url.path == "/auth/saml2/login.php":
                 sso = f"/idp/SSO?SAMLRequest={fresh['request']}&RelayState={quote(sp_login, safe='')}"
                 return self.reply(303, headers=[("Location", sso)])
@@ -1660,7 +1679,58 @@ def test_an_empty_url_skips_the_step_with_a_plain_message(tmp_path):
 
     assert "blank argument" not in done.stderr
     assert "step 02: skipped -- its URL came out empty" in done.stderr, done.stderr
-    assert "step 02: HTTP 000" in done.stderr
+    # Said once: no "HTTP 000 <-- the capture had ..." and no "did not redirect"
+    # for a response that never existed.
+    assert "step 02: HTTP" not in done.stderr
+    assert done.stderr.count("did not redirect") == 1, done.stderr
+
+
+def test_the_option_chosen_among_several_is_picked_not_the_first():
+    """A login page lists ten institutions; the capture chose one of them.
+
+    Reading the first `idp=` link sent people to somebody else's university.
+    """
+    script = _script_for(_moodle_capture("https://m.test"), 4)
+    assert re.search(rf'^IDP="\$\(pick "\$WORK/step01" idp {IDP_HASH} RT_IDP\)"', script, re.M), script
+    for other in OTHER_IDPS:
+        assert other not in script
+
+
+def test_only_a_real_choice_is_carried_into_the_script():
+    """One value is just the value; a token per link is still a token."""
+    from app.replay import _offered
+
+    assert _offered('<a href="/x?idp=aaa">', "idp") == set()
+    assert _offered('<a href="/x?idp=aaa"><a href="/y?idp=aaa">', "idp") == set()
+    assert _offered('<a href="/x?idp=aaa"><a href="/y?idp=bbb">', "idp") == {"aaa", "bbb"}
+    assert _offered('<input type="radio" name="lang" value="fr"><input type="radio" name="lang" value="en">',
+                    "lang") == {"fr", "en"}
+    from app.replay import _SESSION_NAME
+    for name in ("ticket", "csrf_token", "sesskey", "SAMLRequest", "execution", "state"):
+        assert _SESSION_NAME.search(name), name
+    assert not _SESSION_NAME.search("idp")
+
+
+@needs_bash
+def test_pick_sends_the_chosen_option_only_while_it_is_offered(load, tmp_path):
+    links = '<a href="/l?idp=aaa">A</a><a href="/l?a=1&amp;idp=bbb">B</a>'
+
+    def pick(chosen, env=None):
+        (tmp_path / "r.headers").write_text("")
+        (tmp_path / "r.body").write_text(links)
+        harness = tmp_path / "run.sh"
+        harness.write_text(f"set -uo pipefail\n{grab_helper(load)}\n"
+                           f'pick "{tmp_path}/r" idp {chosen} RT_IDP\n')
+        done = subprocess.run([BASH, str(harness)], capture_output=True, text=True,
+                              env={**os.environ, **(env or {})})
+        assert done.returncode == 0, done.stderr
+        return done.stdout, done.stderr
+
+    assert pick("bbb") == ("bbb", "")
+    value, notes = pick("zzz")
+    assert value == ""
+    assert "offers 2 values for idp" in notes and "aaa" in notes and "RT_IDP=..." in notes
+    assert pick("zzz", {"RT_IDP": "aaa"})[0] == "aaa"
 
 
 @needs_bash

@@ -98,6 +98,36 @@ def _is_fixed_value(value: str) -> bool:
 _URL_STATE = re.compile(r"(https?://[^\s;?'\"]*|/[^\s;?'\"]*)[;?][^\s'\"]*")
 
 
+#: Names that carry session state however many of them a page lists. A page
+#: with a different token on each link is not offering a choice, and none of
+#: those tokens may be written into a script.
+_SESSION_NAME = re.compile(
+    r"ticket|token|csrf|xsrf|session|sesskey|sid$|^sid|saml|execution|state|nonce"
+    r"|^code$|jwt|sig(?:nature)?$|^key$|auth",
+    re.I,
+)
+
+
+def _offered(body: str, name: str) -> set[str]:
+    """The values a page offers for ``name`` when it offers more than one.
+
+    Links (`?idp=<a>`, `?idp=<b>`) and radio buttons. One value is not a choice,
+    it is just the value -- and it is often a session token -- so it is not
+    returned.
+    """
+    if not body or name not in body:
+        return set()
+    key = re.escape(name)
+    found = {
+        urllib.parse.unquote(match)
+        for match in re.findall(rf"[?&]{key}=([^&\"'\s<>#]+)", body)
+    }
+    found.update(re.findall(rf"name=[\"']{key}[\"'][^>]*value=[\"']([^\"']*)", body))
+    found.update(re.findall(rf"value=[\"']([^\"']*)[\"'][^>]*name=[\"']{key}[\"']", body))
+    found.discard("")
+    return found if len(found) > 1 else set()
+
+
 def _scrub(text: str) -> str:
     """Free text with the session-bound parts of any URL in it removed.
 
@@ -203,6 +233,9 @@ class _Bindings:
         # variable -> its percent-encoded twin, for requests that carried the
         # value encoded (inside another URL's query, say)
         self.encoded: dict[str, str] = {}
+        # variables whose captured value was one of several the producing page
+        # offered -- read with `pick`, which looks for that same option live
+        self.choices: set[str] = set()
 
         taken: set[str] = set()
         minted_values: set[str] = set()
@@ -284,6 +317,12 @@ class _Bindings:
                         self.extractions.setdefault(producer, []).append(
                             (variable, name, edge.meta.get("source") or "body", value)
                         )
+                        if (
+                            not _SESSION_NAME.search(name)
+                            and not _is_credential(name)
+                            and value in _offered(graph.index.bodies_unescaped[parent], name)
+                        ):
+                            self.choices.add(variable)
                     # Both forms: the decoded value is what matched the response,
                     # the raw form is what literally appears in the request. When
                     # the raw form is the value percent-encoded, it gets a twin
@@ -485,7 +524,9 @@ check() {
   local n="$1" expected="$2" what="$3" got=""
   got=$(cat "$WORK/step${n}.code" 2>/dev/null || true)
   : "${got:=000}"
-  if [ "$expected" = "000" ]; then
+  if [ "$got" = skip ]; then
+    return 0
+  elif [ "$expected" = "000" ]; then
     # The browser recorded this one incompletely, so there is nothing to compare
     # against and no reason to call the replay divergent.
     printf 'step %s: HTTP %-3s %s   (not fully captured, nothing to compare)\n' \
@@ -503,7 +544,14 @@ check() {
 # argument where content is expected") names neither the step nor the cause.
 nourl() {
   printf 'step %s: skipped -- its URL came out empty; the notes above say why\n' "$1" >&2
-  : > "$WORK/step$1.code"
+  printf 'skip' > "$WORK/step$1.code"
+  DIVERGED=1
+}
+
+# A skipped step has no response, so there is nothing to compare, follow or
+# read -- and saying so once, at the step, is enough.
+skipped() {
+  [ "$(cat "$1.code" 2>/dev/null)" = skip ]
 }
 
 # curl exited non-zero. Whether that matters depends entirely on how far it got,
@@ -631,7 +679,9 @@ grab() {
     return 0
   fi
 
-  if [ "$named" = 0 ]; then
+  if skipped "$prefix"; then
+    printf 'note: %s could not be read: %s was skipped.\n' "$name" "$prefix" >&2
+  elif [ "$named" = 0 ]; then
     printf 'note: %s is not in the response at %s anywhere a value could be read\n' \
       "$name" "$prefix" >&2
     printf '      from. Either the live flow differs from the captured one -- often\n' >&2
@@ -662,6 +712,55 @@ grab() {
 }
 MISSING_LIVE=0
 
+# A value the person making the capture *chose* among several the page offered:
+# which identity provider to sign in with, which language, which account. A
+# login page listing ten institutions has ten `idp=` links, and the first one is
+# somebody else's university.
+#
+#   pick PREFIX NAME CHOSEN [OVERRIDE]
+#
+# CHOSEN is the option picked in the capture. It is not a session value -- the
+# page shows the same options to everyone -- and it is only used if the live page
+# still offers it, so it cannot go stale silently. OVERRIDE, when set, picks
+# another option instead.
+pick() {
+  local prefix="$1" name="$2" chosen="$3" override="${4:-}" offered="" candidate count=0
+  if [ -n "$override" ] && [ -n "${!override-}" ]; then
+    printf '%s' "${!override}"
+    return 0
+  fi
+  offered=$(cat "${prefix}.headers" "${prefix}.body" 2>/dev/null | sed 's/&amp;/\&/g' \
+    | { grep -oE "[?&]${name}=[^&\"'[:space:]<>#]+|name=[\"']${name}[\"'][^>]*value=[\"'][^\"']*|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']" || true; } \
+    | sed -E -e "s/^[?&]${name}=//" -e "s/^name=.*value=[\"']//" \
+             -e "s/^value=[\"']([^\"']*).*/\\1/" | sort -u)
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    count=$((count + 1))
+    candidate="$(printf '%b' "${candidate//%/\\x}")"
+    if [ "$candidate" = "$chosen" ]; then
+      printf '%s' "$chosen"
+      return 0
+    fi
+  done <<<"$offered"
+  if skipped "$prefix"; then
+    printf 'note: %s could not be read: %s was skipped.\n' "$name" "$prefix" >&2
+  elif [ "$count" = 0 ]; then
+    printf 'note: %s offers no %s to choose from any more; the live flow differs\n' \
+      "$prefix" "$name" >&2
+    printf '      from the captured one.\n' >&2
+  else
+    printf 'note: %s offers %s values for %s, and the one chosen in the capture\n' \
+      "$prefix" "$count" "$name" >&2
+    printf '      is not among them: the site changed its options, or this account\n' >&2
+    printf '      sees different ones. Offered:\n' >&2
+    printf '%s\n' "$offered" | head -10 | sed 's/^/          /' >&2
+  fi
+  if [ -n "$override" ]; then
+    printf '      Pick one yourself:  %s=... %s\n' "$override" "$0" >&2
+  fi
+  MISSING_LIVE=$((MISSING_LIVE + 1))
+}
+
 # Percent-encoding, byte by byte, for a request that carried a value inside
 # another URL. (`grab` decodes only `%XX`: a `+` in a token is far more often a
 # literal plus than an encoded space.)
@@ -687,6 +786,7 @@ location() {
   target=$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' \
     "${prefix}.headers" 2>/dev/null | tail -1 | tr -d '\r')
   if [ -z "$target" ]; then
+    skipped "$prefix" && return 0
     printf 'note: %s did not redirect, so the step after it has no URL to go to.\n' \
       "$prefix" >&2
     printf '      The capture had a redirect here; see the status reported for it.\n' >&2
@@ -1030,7 +1130,7 @@ def _drop_unused_extractions(body: list[str]) -> list[str]:
     kept: list[str] = []
     skip_echo: str | None = None
     for line in body:
-        match = re.match(r'^([A-Z][A-Z0-9_]*)="\$\(grab ', line)
+        match = re.match(r'^([A-Z][A-Z0-9_]*)="\$\((?:grab|pick) ', line)
         if match:
             variable = match.group(1)
             uses = text.count(f"${{{variable}}}") - text.count(f'echo "  {variable}=${{{variable}}}"')
@@ -1276,11 +1376,20 @@ def as_curl_script(
             # A fixed value may stand in when the live response does not give it
             # up; a session-bound one never does -- it would only ever have
             # worked for whoever made the capture, and only that day.
-            kept = fallback if _is_fixed_value(fallback) else ""
-            body.append(
-                f'{variable}="$(grab "$WORK/step{human:02d}" {shlex.quote(name)} '
-                f'{shlex.quote(kept)} {_env_name(name)})"   # from the {source}'
-            )
+            if variable in bindings.choices:
+                # One option among several the page offers everyone; `pick`
+                # only sends it if the live page still offers it.
+                body.append(
+                    f'{variable}="$(pick "$WORK/step{human:02d}" {shlex.quote(name)} '
+                    f'{shlex.quote(fallback)} {_env_name(name)})"   # the option chosen'
+                    f" among several in the {source}"
+                )
+            else:
+                kept = fallback if _is_fixed_value(fallback) else ""
+                body.append(
+                    f'{variable}="$(grab "$WORK/step{human:02d}" {shlex.quote(name)} '
+                    f'{shlex.quote(kept)} {_env_name(name)})"   # from the {source}'
+                )
             body.append(f'echo "  {variable}=${{{variable}}}"')
             if variable in bindings.encoded:
                 twin = bindings.encoded[variable]
