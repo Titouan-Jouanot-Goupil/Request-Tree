@@ -13,6 +13,7 @@ import re
 import shlex
 import textwrap
 import urllib.parse
+from dataclasses import dataclass, field
 
 from . import har
 from .graph import CREDENTIAL_PARAM, IDENTITY_PARAM, DependencyGraph
@@ -147,6 +148,21 @@ def _var_name(name: str, taken: set[str]) -> str:
     return candidate
 
 
+@dataclass
+class _Binding:
+    """One way a literal can be replaced: a variable, and where it may be used."""
+
+    variable: str
+    #: The step after which the variable exists (-1: before the first request).
+    available_after: int
+    #: Steps whose own dependency points at this binding's producer.
+    consumers: set[int] = field(default_factory=set)
+    #: Only usable in ``consumers``. True for URLs: an address appears as text in
+    #: requests that have nothing to do with it, and swapping it there rebuilds
+    #: them -- once, a whole URL became a variable read from an unrelated page.
+    scoped: bool = False
+
+
 class _Bindings:
     """Which captured values become shell variables, and where they come from."""
 
@@ -160,7 +176,14 @@ class _Bindings:
         # assigned yet. Under `set -u` that kills the script at the first such
         # step, before a single request is made and before anything is printed,
         # which is the least informative way this could possibly fail.
-        self.substitutions: dict[str, tuple[str, int]] = {}
+        #
+        # A literal can have several bindings: the same value may reach two
+        # requests from two different responses, and each request uses the one
+        # its own dependency names -- the nearest producer, as the engine traced
+        # it. Collapsing them to the first one seen once sent a value read from
+        # a page that only *linked* to it, where the right one was in a form the
+        # identity provider had just returned.
+        self.substitutions: dict[str, list[_Binding]] = {}
         # step index -> [(variable, name, source, fallback)] to extract after it
         self.extractions: dict[int, list[tuple[str, str, str, str]]] = {}
         # step index -> [comment] for values this chain cannot produce
@@ -180,14 +203,12 @@ class _Bindings:
         # variable -> its percent-encoded twin, for requests that carried the
         # value encoded (inside another URL's query, say)
         self.encoded: dict[str, str] = {}
-        # literal -> the only steps it may be swapped in. Set for fixed values:
-        # a site's own URL appears in nearly every request, and swapping it
-        # wherever it appears rewrites requests that never depended on it.
-        self.scope_of: dict[str, set[int]] = {}
 
         taken: set[str] = set()
-        seen_values: set[str] = set()
+        minted_values: set[str] = set()
         named: dict[tuple[int, str], str] = {}
+        #: (producer step, value) -> variable, so one response is read once
+        by_source: dict[tuple[int, str], str] = {}
 
         for node in spine:
             step = self.position[node]
@@ -217,12 +238,6 @@ class _Bindings:
 
                     if len(value) < _MIN_SUBSTITUTION:
                         continue
-                    if value in seen_values:
-                        # Already extracted; if it is scoped, this step uses it too.
-                        for literal in (raw, value):
-                            if literal in self.scope_of:
-                                self.scope_of[literal].add(step)
-                        continue
 
                     if edge.kind == "client-value" and not _is_credential(name):
                         if _PUBLIC_SHAPE.match(value):
@@ -236,7 +251,9 @@ class _Bindings:
                         # defaulted, because an opaque identifier the page
                         # minted is usually all that stands between someone and
                         # the record it names.
-                        seen_values.add(value)
+                        if value in minted_values:
+                            continue
+                        minted_values.add(value)
                         # Prefixed, because this one is read from the
                         # environment and a bare SESSION_ID would quietly pick
                         # up whatever the caller happens to have exported.
@@ -247,7 +264,7 @@ class _Bindings:
                         # Assigned before the first request, so always in scope.
                         for literal in (raw, value):
                             if len(literal) >= _MIN_SUBSTITUTION:
-                                self.substitutions[literal] = (variable, -1)
+                                self._bind(literal, variable, -1, None, scoped=False)
                         continue
 
                     if parent not in self.position:
@@ -258,26 +275,63 @@ class _Bindings:
                         )
                         continue
 
-                    seen_values.add(value)
-                    variable = _var_name(name, taken)
-                    self.extractions.setdefault(self.position[parent], []).append(
-                        (variable, name, edge.meta.get("source") or "body", value)
-                    )
+                    # Read from this edge's own producer -- once per producer,
+                    # however many requests it feeds.
+                    producer = self.position[parent]
+                    variable = by_source.get((producer, value))
+                    if variable is None:
+                        variable = by_source[(producer, value)] = _var_name(name, taken)
+                        self.extractions.setdefault(producer, []).append(
+                            (variable, name, edge.meta.get("source") or "body", value)
+                        )
                     # Both forms: the decoded value is what matched the response,
                     # the raw form is what literally appears in the request. When
                     # the raw form is the value percent-encoded, it gets a twin
                     # variable holding the live value encoded the same way.
-                    available_after = self.position[parent]
                     raw_variable = variable
                     if raw and raw != value and urllib.parse.unquote(raw) == value:
                         raw_variable = self.encoded.setdefault(
                             variable, _var_name(f"{variable}_ENC", taken)
                         )
+                    scoped = bool(_PUBLIC_SHAPE.match(value))
                     for literal, target in ((raw, raw_variable), (value, variable)):
                         if len(literal) >= _MIN_SUBSTITUTION:
-                            self.substitutions[literal] = (target, available_after)
-                            if _is_fixed_value(value):
-                                self.scope_of.setdefault(literal, set()).add(step)
+                            self._bind(literal, target, producer, step, scoped=scoped)
+
+    def _bind(
+        self, literal: str, variable: str, available_after: int,
+        consumer: int | None, *, scoped: bool,
+    ) -> None:
+        """Record that ``literal`` may become ``variable``, for ``consumer``."""
+        for binding in self.substitutions.setdefault(literal, []):
+            if binding.variable == variable:
+                if consumer is not None:
+                    binding.consumers.add(consumer)
+                return
+        self.substitutions[literal].append(
+            _Binding(variable, available_after, {consumer} if consumer is not None else set(), scoped)
+        )
+
+    def _choose(self, bindings: list[_Binding], position: int | None) -> str | None:
+        """The variable a literal becomes at ``position``, if any.
+
+        Only variables already assigned. A scoped binding only in the requests
+        that depend on it. Among the rest, the one this request's own dependency
+        names, then the most recently produced.
+        """
+        best: _Binding | None = None
+        best_rank: tuple[bool, int] | None = None
+        for binding in bindings:
+            if position is not None:
+                if binding.available_after >= position:
+                    continue
+                if binding.scoped and position not in binding.consumers:
+                    continue
+            rank = (position is not None and position in binding.consumers,
+                    binding.available_after)
+            if best_rank is None or rank > best_rank:
+                best, best_rank = binding, rank
+        return best.variable if best else None
 
     def note_untraced(self, graph: DependencyGraph, spine: list[int]) -> None:
         """Find the values nothing produced, and stop sending them as captured.
@@ -288,7 +342,7 @@ class _Bindings:
         variable, empty unless supplied -- for a fingerprint, empty is what a
         browser with JavaScript turned off sends.
         """
-        taken = {variable for variable, _ in self.substitutions.values()}
+        taken = {b.variable for bindings in self.substitutions.values() for b in bindings}
         for step, node in enumerate(spine):
             for location, name, value, raw in token_candidates(graph.entries[node]):
                 if _is_credential(name) or _is_fixed_value(value):
@@ -306,7 +360,7 @@ class _Bindings:
                 variable = _unique_env_name(name, taken)
                 for literal in (raw, value):
                     if len(literal) >= _MIN_SUBSTITUTION:
-                        self.substitutions[literal] = (f"{variable}:-", -1)
+                        self._bind(literal, f"{variable}:-", -1, None, scoped=False)
                 self.untraced.append((variable, name, location, step))
 
     def _scope(self, text: str, position: int | None) -> tuple[str, dict[str, str]]:
@@ -347,15 +401,11 @@ class _Bindings:
         if not text:
             return "''"
         text, scoped = self._scope(text, position)
-        table = {
-            literal: variable
-            for literal, (variable, available_after) in self.substitutions.items()
-            if position is None
-            or (
-                available_after < position
-                and (literal not in self.scope_of or position in self.scope_of[literal])
-            )
-        }
+        table = {}
+        for literal, bindings in self.substitutions.items():
+            variable = self._choose(bindings, position)
+            if variable is not None:
+                table[literal] = variable
         table.update(scoped)
         table.update(extra or {})
         literals = sorted(table, key=len, reverse=True)
@@ -446,6 +496,14 @@ check() {
     printf 'step %s: HTTP %-3s %s   <-- the capture had %s\n' "$n" "$got" "$what" "$expected" >&2
     DIVERGED=1
   fi
+}
+
+# A step whose URL came out empty -- a redirect that did not happen, a value
+# that could not be read. Say so and skip it: curl's own complaint ("blank
+# argument where content is expected") names neither the step nor the cause.
+nourl() {
+  printf 'step %s: skipped -- its URL came out empty; the notes above say why\n' "$1" >&2
+  : > "$WORK/step$1.code"
 }
 
 # curl exited non-zero. Whether that matters depends entirely on how far it got,
@@ -539,19 +597,34 @@ grab() {
     [ -s "$file" ] || continue
     grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]|(^|[^A-Za-z0-9_])${name}[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_.-]" \
       "$file" 2>/dev/null && named=1
+    # Each shape escapes its value its own way, and the rest of this script works
+    # with the value itself, as the capture did. A query parameter is
+    # percent-encoded (`next=https%3A%2F%2F...`); an HTML attribute is
+    # entity-escaped (`...?a=1&amp;b=2` -- a RelayState URL sent back like that
+    # is refused); a JSON string may escape its slashes (`https:\/\/...`).
+    # Where a request needs an encoded form, the script re-encodes explicitly.
     value=$(sed -n "s/.*[?&]${name}=\([^&\"'[:space:]]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
-    # A query parameter arrives percent-encoded -- `next=https%3A%2F%2F...`. The
-    # rest of this script works with the decoded value, as the capture did;
-    # where a request needs the encoded form, it re-encodes it explicitly.
-    [ -z "$value" ] || value="$(printf '%b' "${value//%/\\x}")"
-    [ -n "$value" ] || value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    if [ -n "$value" ]; then
+      value="$(printf '%b' "${value//%/\\x}")"
+      break
+    fi
+    value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*value=[\"']\([^\"']*\)[\"'][^>]*name=[\"']${name}[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
-    [ -n "$value" ] || value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
+    if [ -n "$value" ]; then
+      value=$(printf '%s' "$value" | sed -e 's/&quot;/"/g' -e "s/&#39;/'/g" -e "s/&#x27;/'/g" \
+        -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's#&\#x2F;#/#g' -e 's#&\#47;#/#g' \
+        -e 's/&#x3D;/=/g' -e 's/&#61;/=/g' -e 's/&amp;/\&/g')
+      break
+    fi
+    value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     # An unquoted key: every JavaScript object literal, and JSON written by hand.
     [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     # A script assignment, quoted or not: `var IdGroupe = <id>;`.
     [ -n "$value" ] || value=$(sed -n "s/.*[^A-Za-z0-9_]${name}[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\).*/\1/p" "$file" 2>/dev/null | head -1 || true)
-    if [ -n "$value" ]; then break; fi
+    if [ -n "$value" ]; then
+      value=$(printf '%s' "$value" | sed 's#\\/#/#g')
+      break
+    fi
   done
   if [ -n "$value" ]; then
     printf '%s' "$value"
@@ -1187,12 +1260,14 @@ def as_curl_script(
         # One flag per line: captured tokens are routinely kilobytes long, so a
         # single-line curl would be unreadable and uneditable.
         flags = _flags(entry, bindings, human, earlier_urls)
+        body.append(f'if [ -n "$URL_{human:02d}" ]; then')
         body.append("curl \\")
         body.extend(f"  {flag} \\" for flag in flags[:-1])
         body.append(
             f'  {flags[-1]} > "$WORK/step{human:02d}.code" '
             f'|| failed {human:02d} "$?"'
         )
+        body.append(f"else nourl {human:02d}; fi")
         expected = entry.status if entry.status else "000"
         body.append(f"check {human:02d} {expected} {shlex.quote(shown)}")
         earlier_urls[key] = f"URL_{human:02d}"

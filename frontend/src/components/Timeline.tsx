@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useIsPhone } from "../useMedia";
 import { api } from "../api";
 import type { GraphView, SearchField, SearchMatch, SlimEntry } from "../types";
 import { formatBytes, statusClass } from "../format";
 import Highlight from "./Highlight";
+import type { Direction } from "./HitNavigator";
 
 //: Rows are positioned by hand for windowing, so the height lives here rather
 //: than in CSS -- and a phone gets taller ones, because a 26px target is a
@@ -22,6 +23,11 @@ interface Props {
   durationMs: number;
   fields: SearchField[];
   onNeedles: (needles: string[]) => void;
+  /** The requests the search matched, in list order; empty when not searching. */
+  onMatches: (ids: number[]) => void;
+  onStep: (direction: Direction) => void;
+  /** The ‹ › arrows, shown beside the search box. */
+  hitNav: ReactNode;
 }
 
 const TYPE_GROUPS: Record<string, string[]> = {
@@ -55,6 +61,9 @@ export default function Timeline({
   durationMs,
   fields,
   onNeedles,
+  onMatches,
+  onStep,
+  hitNav,
 }: Props) {
   const rowHeight = useIsPhone() ? ROW_HEIGHT_PHONE : ROW_HEIGHT;
   const [query, setQuery] = useState("");
@@ -159,6 +168,12 @@ export default function Timeline({
     });
   }, [entries, query, matchedIds, host, typeGroup, onlyRelevant, view, ancestors]);
 
+  // The arrows walk the requests that are listed, filters included.
+  const hasQuery = query.trim() !== "";
+  useEffect(() => {
+    onMatches(hasQuery ? rows.map((row) => row.id) : []);
+  }, [rows, hasQuery, onMatches]);
+
   // Keep the selected request visible when it is chosen from the tree or chain.
   useEffect(() => {
     if (selected === null || !scroller.current) return;
@@ -194,8 +209,14 @@ export default function Timeline({
           placeholder={`Filter ${entries.length} requests — url, or cookie-value:…`}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || !hasQuery) return;
+            event.preventDefault();
+            onStep(event.shiftKey ? -1 : 1);
+          }}
           spellCheck={false}
         />
+        {hitNav}
         <button
           className={showHelp ? "active" : ""}
           onClick={() => setShowHelp((open) => !open)}

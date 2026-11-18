@@ -221,6 +221,12 @@ field. In the Request tab every hit is highlighted across the URL, query string,
 headers, cookies, body fields and response body, and the body scrolls to the
 first one.
 
+**‹ › jump between hits.** The arrows beside the search box (or Enter and
+Shift+Enter in it) move to the next or previous highlighted occurrence in the
+open request; past the last one they open the next matching request, and they
+wrap at the end of the list. The counter reads `2/5 · req 3/12`. On a phone the
+arrows also sit at the top of the Request tab.
+
 URL-only filtering happens in the browser and stays instant; field queries reach
 into headers, cookies and bodies, so the API resolves them.
 
@@ -315,9 +321,18 @@ as a fallback or in a comment.
 
   A value read from a query string is decoded (`next=https%3A%2F%2F…` becomes a
   URL), and where a request carried it encoded inside another URL, the script
-  re-encodes it there. A fixed value is only swapped into the requests that
-  depend on it: a site's own address appears in nearly every request, and
-  swapping it everywhere would rebuild pages that never depended on it.
+  re-encodes it there. A value read from an HTML attribute has its entities
+  decoded (`&amp;` becomes `&`), and one read from JSON its `\/` escapes. A
+  fixed value is only swapped into the requests that depend on it: a site's own
+  address appears in nearly every request, and swapping it everywhere would
+  rebuild pages that never depended on it.
+- **Each request reads a value from its own source.** The same value can reach
+  two requests by different routes — a SAML `RelayState` linked from a login page
+  and also written into the IdP's form. Each request takes it from the response
+  it actually depends on, not from whichever extraction came last.
+- **A step whose URL comes out empty is skipped**, with a one-line message,
+  rather than calling curl with a blank argument; the notes above it say which
+  value could not be read.
 - **Short ids are read live too.** An account or group number like `groupe=843`
   is too short to trace by value, so it is traced by name: to the earlier
   response that assigns it (`var IdGroupe = 843;`). The script reads it from

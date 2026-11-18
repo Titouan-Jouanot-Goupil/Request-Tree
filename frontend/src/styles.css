@@ -766,3 +766,19 @@ pre.body mark.hit { scroll-margin: 60px; }
   .snippet, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .url-line, .kv td, .step .where { overflow-wrap: anywhere; }
 }
+
+/* ------------------------------------------------------------ hit arrows */
+
+.hit-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+.hit-nav button { padding: 2px 8px; font-size: 14px; line-height: 1; }
+.hit-count { font: 11px/1 var(--mono); color: var(--text-dim); margin-left: 4px; white-space: nowrap; }
+.hit-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--bg-raised); }
+.inspector mark.hit { scroll-margin: 60px; }
+.inspector mark.hit.current {
+  background: #d39a2a;
+  color: #1a1205;
+  box-shadow: 0 0 0 2px #ffd98a;
+}
+@media (max-width: 760px) {
+  .hit-nav button { min-width: 36px; min-height: 32px; font-size: 18px; }
+}

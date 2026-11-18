@@ -5,7 +5,8 @@ import type { GraphView, SearchField, SessionDetail, SessionMeta } from "./types
 import CriticalPath from "./components/CriticalPath";
 import Guide, { type GuideSection } from "./components/Guide";
 import Logo from "./components/Logo";
-import Inspector from "./components/Inspector";
+import HitNavigator, { type Direction, type HitPosition } from "./components/HitNavigator";
+import Inspector, { type HitStep, type Landing } from "./components/Inspector";
 import RequestTree from "./components/RequestTree";
 import SessionBar from "./components/SessionBar";
 import Timeline from "./components/Timeline";
@@ -30,6 +31,12 @@ export default function App() {
   const [guide, setGuide] = useState<GuideSection | null>(null);
   // What the active search is looking for, so every pane can highlight it.
   const [needles, setNeedles] = useState<string[]>([]);
+  // The ‹ › arrows: the requests the search matched, where to land in the next
+  // one, the last arrow press, and where the inspector says we are.
+  const [matchIds, setMatchIds] = useState<number[]>([]);
+  const [landing, setLanding] = useState<Landing>("auto");
+  const [hitStep, setHitStep] = useState<HitStep | null>(null);
+  const [hitPosition, setHitPosition] = useState<HitPosition | null>(null);
   const [build, setBuild] = useState<string | null>(null);
   const [stale, setStale] = useState<string[] | null>(null);
   const [mandatoryOnly, setMandatoryOnly] = useState(false);
@@ -130,9 +137,74 @@ export default function App() {
     const previous = targetRef.current;
     if (previous !== null && previous !== id) setHistory((past) => [...past, previous]);
     setTarget(id);
+    setLanding("auto");
     // On a phone, picking a request from the list means you want to look at it.
     setPhonePane("detail");
   }, []);
+
+  // List order, so the arrows can find the next match after a request the
+  // search does not list.
+  const order = useMemo(() => {
+    const map = new Map<number, number>();
+    session?.entries.forEach((entry, index) => map.set(entry.id, index));
+    return map;
+  }, [session]);
+
+  const press = useCallback((direction: Direction, to?: "first" | "last") => {
+    setHitStep((last) => ({ nonce: (last?.nonce ?? 0) + 1, direction, to }));
+  }, []);
+
+  // Open the next (or previous) matching request, wrapping at the ends, and
+  // land on its first (or last) highlight.
+  const jumpRequest = useCallback(
+    (direction: Direction) => {
+      if (matchIds.length === 0) return;
+      const current = targetRef.current;
+      const at = current === null ? -1 : matchIds.indexOf(current);
+      let next: number;
+      if (at >= 0) {
+        next = matchIds[(at + direction + matchIds.length) % matchIds.length];
+      } else {
+        const here = current === null ? -1 : order.get(current) ?? -1;
+        const after = matchIds.filter((id) => (order.get(id) ?? 0) > here);
+        const before = matchIds.filter((id) => (order.get(id) ?? 0) < here);
+        next =
+          direction > 0
+            ? (after[0] ?? matchIds[0])
+            : (before[before.length - 1] ?? matchIds[matchIds.length - 1]);
+      }
+      const edge = direction > 0 ? "first" : "last";
+      setTab("inspector");
+      setPhonePane("detail");
+      if (next === current) {
+        // The only match: wrap around inside it.
+        press(direction, edge);
+        return;
+      }
+      select(next);
+      setLanding(edge);
+    },
+    [matchIds, order, select, press],
+  );
+
+  const step = useCallback(
+    (direction: Direction) => {
+      const current = targetRef.current;
+      if (current === null || !matchIds.includes(current)) {
+        jumpRequest(direction);
+        return;
+      }
+      setPhonePane("detail");
+      if (tab !== "inspector") {
+        // Open the request you are on rather than skipping past it.
+        setLanding(direction > 0 ? "first" : "last");
+        setTab("inspector");
+        return;
+      }
+      press(direction);
+    },
+    [matchIds, tab, jumpRequest, press],
+  );
 
   const goBack = useCallback(() => {
     if (history.length === 0) return;
@@ -153,6 +225,16 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [goBack]);
+
+  const matchAt = target === null ? -1 : matchIds.indexOf(target);
+  const hitNav = (
+    <HitNavigator
+      onStep={step}
+      matching={matchIds.length}
+      occurrence={tab === "inspector" && matchAt >= 0 ? hitPosition : null}
+      request={matchAt >= 0 ? { index: matchAt, total: matchIds.length } : null}
+    />
+  );
 
   const leaks = session?.meta.credentialLeaks ?? [];
 
@@ -302,6 +384,9 @@ export default function App() {
             durationMs={meta.durationMs}
             fields={fields}
             onNeedles={setNeedles}
+            onMatches={setMatchIds}
+            onStep={step}
+            hitNav={hitNav}
           />
         </div>
 
@@ -376,6 +461,12 @@ export default function App() {
             )}
           </div>
 
+          {/* On a phone the search box is on the other pane, so the arrows
+              come along to this one. */}
+          {isPhone && tab === "inspector" && matchIds.length > 0 && (
+            <div className="hit-bar">{hitNav}</div>
+          )}
+
           <div className={`tab-body${tab === "tree" ? " flow" : ""}`}>
             {target === null || !view ? (
               <div className="empty-note">
@@ -406,6 +497,10 @@ export default function App() {
                 entryId={target}
                 onSelect={select}
                 needles={needles}
+                landing={landing}
+                hitStep={hitStep}
+                onHitPosition={setHitPosition}
+                onHitEdge={(direction) => jumpRequest(direction)}
               />
             )}
           </div>

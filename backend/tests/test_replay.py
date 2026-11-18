@@ -1485,3 +1485,191 @@ def test_the_django_cas_flow_replays_to_the_page_behind_the_login(tmp_path):
     assert "Bad hostname" not in done.stderr, done.stderr
     assert re.search(r"step \d+: HTTP 200 GET /etudiants/", done.stdout), done.stdout + done.stderr
     assert "/etudiants/" in hits
+
+
+# ------------------------------------------- Moodle: RelayState and its two sources
+
+
+IDP_HASH = "0123456789abcdef0123456789abcdef"
+
+
+def _moodle_capture(base: str) -> bytes:
+    """Moodle's SAML login, as it broke.
+
+    The login page only *links* to the SP's login URL; that same URL rides
+    through the IdP as RelayState and comes back in the IdP's auto-post form.
+    Two responses hold the value; only the second names it RelayState.
+    """
+    from urllib.parse import quote
+
+    sp_login = f"{base}/auth/saml2/login.php?wants=x&idp={IDP_HASH}&passive=off"
+    sso = f"{base}/idp/SSO?SAMLRequest=fVJNb4MwDL3vV-stale-9f3a1b7c&RelayState={quote(sp_login, safe='')}"
+    escaped = sp_login.replace("&", "&amp;")
+
+    def entry(method, url, status, *, location=None, body="", post=None, cookie=None, sends=None):
+        headers = [{"name": "Location", "value": location}] if location else []
+        if cookie:
+            headers.append({"name": "Set-Cookie", "value": cookie})
+        request = {"method": method, "url": url, "httpVersion": "HTTP/1.1", "headers": [],
+                   "cookies": [{"name": "MoodleSession", "value": sends}] if sends else [],
+                   "queryString": _raw_query(url), "headersSize": -1, "bodySize": -1}
+        if post:
+            request["headers"] = [{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}]
+            request["postData"] = {"mimeType": "application/x-www-form-urlencoded",
+                                   "text": "&".join(f"{k}={quote(v, safe='')}" for k, v in post),
+                                   "params": [{"name": k, "value": v} for k, v in post]}
+        return {"startedDateTime": "2026-11-18T10:00:00.000+01:00", "time": 5, "request": request,
+                "response": {"status": status, "statusText": "", "httpVersion": "HTTP/1.1",
+                             "headers": headers, "cookies": [],
+                             "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                             "redirectURL": location or "", "headersSize": -1, "bodySize": -1},
+                "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2}}
+
+    form = (f'<form method="post" action="{base}/acs">'
+            f'<input type="hidden" name="RelayState" value="{escaped}">'
+            f'<input type="hidden" name="SAMLResponse" value="PD94bWwgdmVyc2lvbj0iMS4wIj8-stale"></form>')
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"}, "pages": [], "entries": [
+        entry("GET", f"{base}/login/index.php", 200,
+              body=f'<a class="btn" href="{escaped}">Log in with IP Paris</a>'),
+        entry("GET", sp_login, 303, location=sso),
+        entry("GET", sso, 200, body=form),
+        entry("POST", f"{base}/acs", 303, location=f"{base}/my/",
+              cookie="MoodleSession=stale-moodle-session; Path=/",
+              post=[("RelayState", sp_login), ("SAMLResponse", "PD94bWwgdmVyc2lvbj0iMS4wIj8-stale")]),
+        entry("GET", f"{base}/my/", 200, body="<html>my courses</html>", sends="stale-moodle-session"),
+    ]}}).encode()
+
+
+def test_a_url_value_is_swapped_only_where_it_is_needed():
+    """Step 2 *is* a request to the RelayState URL; it never depended on it."""
+    script = _script_for(_moodle_capture("https://m.test"), 4)
+    step_two = next(line for line in script.splitlines() if line.startswith("URL_02="))
+    # Its own query values may still be read live (the idp hash is), but the
+    # URL is not replaced wholesale by the RelayState variable.
+    assert "/auth/saml2/login.php?" in step_two, step_two
+    assert "RELAYSTATE" not in step_two, step_two
+
+
+def test_each_request_uses_the_value_from_its_own_source():
+    """The ACS POST's RelayState comes from the IdP's form, not the login page."""
+    script = _script_for(_moodle_capture("https://m.test"), 4)
+    grabs = dict(re.findall(r'^(\w+)="\$\(grab "\$WORK/step(\d+)" RelayState ', script, re.M))
+    post = next(line for line in script.splitlines() if '"RelayState=${' in line)
+    variable = re.search(r"\$\{(\w+)\}", post).group(1)
+    assert grabs.get(variable) == "03", (grabs, post)
+
+
+@needs_bash
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs curl")
+def test_the_moodle_saml_flow_replays_to_the_courses_page(tmp_path):
+    """End to end, against a stand-in that issues fresh SAML values every run."""
+    import secrets
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, quote, urlsplit
+    import html as html_module
+
+    fresh = {"request": secrets.token_hex(8), "response": "PD94" + secrets.token_hex(16),
+             "session": secrets.token_hex(16)}
+
+    class Moodle(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body=b"", headers=()):
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            base = f"http://{self.headers['Host']}"
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            sp_login = f"{base}/auth/saml2/login.php?wants=x&idp={IDP_HASH}&passive=off"
+            if url.path == "/login/index.php":
+                link = html_module.escape(sp_login)
+                return self.reply(200, f'<a href="{link}">Log in</a>'.encode())
+            if url.path == "/auth/saml2/login.php":
+                sso = f"/idp/SSO?SAMLRequest={fresh['request']}&RelayState={quote(sp_login, safe='')}"
+                return self.reply(303, headers=[("Location", sso)])
+            if url.path == "/idp/SSO" and query.get("SAMLRequest", [""])[0] == fresh["request"]:
+                relay = html_module.escape(query["RelayState"][0])
+                form = (f'<form action="{base}/acs"><input name="RelayState" value="{relay}">'
+                        f'<input name="SAMLResponse" value="{fresh["response"]}"></form>')
+                return self.reply(200, form.encode())
+            if url.path == "/my/" and f"MoodleSession={fresh['session']}" in (self.headers.get("Cookie") or ""):
+                return self.reply(200, b"<html>my courses</html>")
+            return self.reply(400)
+
+        def do_POST(self):
+            base = f"http://{self.headers['Host']}"
+            form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            expected = f"{base}/auth/saml2/login.php?wants=x&idp={IDP_HASH}&passive=off"
+            if form.get("RelayState", [""])[0] != expected or form.get("SAMLResponse", [""])[0] != fresh["response"]:
+                return self.reply(400)
+            return self.reply(303, headers=[("Location", f"{base}/my/"),
+                                            ("Set-Cookie", f"MoodleSession={fresh['session']}; Path=/")])
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Moodle)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        path = tmp_path / "chain.sh"
+        path.write_text(_script_for(_moodle_capture(base), 4))
+        done = subprocess.run([BASH, str(path)], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "TMPDIR": str(tmp_path)})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert "blank argument" not in done.stderr, done.stderr
+    assert re.search(r"step \d+: HTTP 200 GET /my/", done.stdout), done.stdout + done.stderr
+
+
+@needs_bash
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs curl")
+def test_an_empty_url_skips_the_step_with_a_plain_message(tmp_path):
+    """No redirect where the capture had one: say which step and why, not curl's
+    "option : blank argument where content is expected"."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class NoRedirect(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), NoRedirect)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        path = tmp_path / "chain.sh"
+        path.write_text(_script_for(_session_capture(base), 1))
+        done = subprocess.run([BASH, str(path)], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "TMPDIR": str(tmp_path)})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert "blank argument" not in done.stderr
+    assert "step 02: skipped -- its URL came out empty" in done.stderr, done.stderr
+    assert "step 02: HTTP 000" in done.stderr
+
+
+@needs_bash
+def test_grab_unescapes_what_each_shape_escapes(load, tmp_path):
+    """The value itself, whatever the page wrapped it in."""
+    value, _ = grab(load, tmp_path, "RelayState", "''",
+                    body='<input type="hidden" name="RelayState" '
+                         'value="https://m.test/login.php?a=1&amp;b=2&amp;c=&quot;3&quot;">')
+    assert value == 'https://m.test/login.php?a=1&b=2&c="3"'
+    value, _ = grab(load, tmp_path, "back", "''",
+                    body='{"back": "https:\\/\\/m.test\\/x"}')
+    assert value == "https://m.test/x"

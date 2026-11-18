@@ -677,6 +677,14 @@ status:3xx method:POST       redirecting form submissions
           scrolled to the first hit automatically.
         </li>
         <li>
+          The <strong>‹ ›</strong> arrows beside the search box (or <kbd>Enter</kbd> and{" "}
+          <kbd>Shift+Enter</kbd> in it) jump from one highlighted occurrence to the next. Past the
+          last one in a request, they open the next matching request at its first occurrence, and
+          wrap around at the end of the list. The counter reads <code>2/5 · req 3/12</code>: the
+          second of five occurrences, in the third of twelve matching requests. On a phone the
+          arrows also sit at the top of the Request tab.
+        </li>
+        <li>
           If the value is in a part of a large body that was not kept, the Response body heading
           says so rather than implying there was no match.
         </li>
