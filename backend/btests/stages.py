@@ -112,13 +112,15 @@ def register_capture_secrets(context, path: Path) -> int:
 
 
 def resolve_target(entries: list[dict], target) -> int:
-    """Index of the request a case points at, by exact path."""
+    """Index of the request a case points at, by exact path (minus any
+    `;jsessionid=`), narrowed by method, status and query text when given."""
     hits = [
         row["id"]
         for row in entries
-        if row.get("path") == target.path
+        if (row.get("path") or "").split(";", 1)[0] == target.path
         and (target.method is None or row.get("method") == target.method)
         and (target.status is None or row.get("status") == target.status)
+        and (target.query is None or target.query in (row.get("url") or "").partition("?")[2])
     ]
     if not hits:
         near = sorted({row.get("path", "") for row in entries if target.path in (row.get("url") or "")})

@@ -26,6 +26,9 @@ class Target:
     is re-exported, and a substring is treacherous: `/Eplug/Agenda/Agenda.asp`
     matches the `aspxtoasp.aspx?url=/Eplug/Agenda/Agenda.asp` redirector two
     requests earlier, which is a different request with a different chain.
+
+    A `;jsessionid=...` on the path is ignored: it is the capturing session's,
+    and changes with every capture of the same page.
     """
 
     path: str
@@ -34,6 +37,9 @@ class Target:
     pick: str = "last"
     method: str | None = None
     status: int | None = None
+    #: Text the query string must contain, for an API that serves every call
+    #: from one path -- Moodle's `service.php?info=<method name>`, say.
+    query: str | None = None
 
 
 @dataclass(frozen=True)

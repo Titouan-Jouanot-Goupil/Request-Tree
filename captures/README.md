@@ -20,11 +20,22 @@ is not on this machine.
    cookies entirely, open the inspector, turn on persistent logs, sign in, then
    click through to the page you care about one request at a time, avoiding
    `target="_blank"` navigations. Then export the whole log.
-2. Drop it in here with a short, shell-safe name: `agenda-si-etudiants.har`,
+2. Drop it in here with a short, shell-safe name: `schedule.har`,
    not `example.com_Archive [26-10-20 14-28-28].har`.
+
+   The cases expect these names today:
+
+   | file | case | what it captures |
+   | --- | --- | --- |
+   | `schedule.har` | `agenda` | sign-in, then the week's schedule on si-etudiants |
+   | `notes.har` | `notes` | sign-in, then the grades page (`MesNotes`) on tomcatprod9 |
+   | `todo.har` | `moodle-todo` | sign-in to Moodle, then the dashboard's to-do list |
+   | `agenda-river.h.minet.net.har` | `river-login`, `river-session` | river's timetable |
 3. Copy the closest existing case in `backend/btests/cases/` to a new
    `cases/<nn>_<name>.py` and fill in the measured numbers. `10_agenda.py` is
    the one to copy for a page reached through a redirect chain;
+   `30_moodle_todo.py` for an API call that shares its path with others
+   (`Target(query=...)` tells them apart);
    `20_river_login.py` for a JSON API; `21_river_session.py` for a flow whose
    requests are linked by a value the page generated itself. The comments in
    each say where every number comes from and how to obtain it for a new

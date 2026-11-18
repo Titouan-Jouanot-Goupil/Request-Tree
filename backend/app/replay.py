@@ -98,12 +98,14 @@ def _is_fixed_value(value: str) -> bool:
 _URL_STATE = re.compile(r"(https?://[^\s;?'\"]*|/[^\s;?'\"]*)[;?][^\s'\"]*")
 
 
-#: Names that carry session state however many of them a page lists. A page
-#: with a different token on each link is not offering a choice, and none of
-#: those tokens may be written into a script.
+#: Names that carry session state. Their captured value is never written into a
+#: script -- not as a choice among several a page lists (a different token on
+#: each link is not a choice), and not as a fallback either, however much it
+#: looks like a word: Moodle's `sesskey` is ten letters and digits that the word
+#: test reads as `WQ`, `IGGA`, `Nv`... and it is a live session key.
 _SESSION_NAME = re.compile(
     r"ticket|token|csrf|xsrf|session|sesskey|sid$|^sid|saml|execution|state|nonce"
-    r"|^code$|jwt|sig(?:nature)?$|^key$|auth",
+    r"|^code$|jwt|sig(?:nature)?$|^key$",
     re.I,
 )
 
@@ -1424,7 +1426,11 @@ def as_curl_script(
                     f" among several in the {source}"
                 )
             else:
-                kept = fallback if _is_fixed_value(fallback) else ""
+                kept = (
+                    fallback
+                    if _is_fixed_value(fallback) and not _SESSION_NAME.search(name)
+                    else ""
+                )
                 body.append(
                     f'{variable}="$(grab "$WORK/step{human:02d}" {shlex.quote(name)} '
                     f'{shlex.quote(kept)} {_env_name(name)})"   # from the {source}'

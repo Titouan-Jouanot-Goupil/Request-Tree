@@ -1713,6 +1713,34 @@ def test_the_option_chosen_among_several_is_picked_not_the_first():
         assert other not in script
 
 
+def test_a_session_named_value_never_falls_back_to_the_captured_one():
+    """Moodle's sesskey is word-shaped enough to pass for a fixed name."""
+    key = "WQ4IGGANvC"
+
+    def entry(method, url, body=""):
+        return {"startedDateTime": "2026-11-18T10:00:00.000+01:00", "time": 5,
+                "request": {"method": method, "url": url, "httpVersion": "HTTP/1.1",
+                            "headers": [], "cookies": [], "queryString": _raw_query(url),
+                            "headersSize": -1, "bodySize": -1},
+                "response": {"status": 200, "statusText": "", "httpVersion": "HTTP/1.1",
+                             "headers": [], "cookies": [],
+                             "content": {"size": len(body), "mimeType": "text/html", "text": body},
+                             "redirectURL": "", "headersSize": -1, "bodySize": -1},
+                "cache": {}, "timings": {"send": 0, "wait": 3, "receive": 2}}
+
+    capture = json.dumps({"log": {"version": "1.2", "creator": {"name": "Firefox"}, "pages": [],
+                                  "entries": [
+        entry("GET", "https://m.test/my/", f'<script>M.cfg = {{"sesskey":"{key}"}};</script>'),
+        entry("POST", f"https://m.test/lib/ajax/service.php?sesskey={key}&info=x"),
+    ]}}).encode()
+    script = _script_for(capture, 1)
+    assert re.search(r'grab "\$WORK/step01" sesskey', script), script
+    assert key not in script
+    assert replay._is_fixed_value(key)   # why the name has to decide
+    assert replay._SESSION_NAME.search("sesskey")
+    assert not replay._SESSION_NAME.search("auth")   # a fixed provider name, kept
+
+
 def test_only_a_real_choice_is_carried_into_the_script():
     """One value is just the value; a token per link is still a token."""
     from app.replay import _offered

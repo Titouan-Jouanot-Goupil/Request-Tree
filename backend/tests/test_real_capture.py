@@ -62,9 +62,12 @@ def test_sso_chain_from_credentials_to_the_final_request(real):
     assert any("ticket" in w for w in whys), "CAS service ticket"
 
 
-def test_the_saml_assertion_comes_from_an_aborted_response(real):
-    """The response carrying the SAMLResponse has status 0 and an empty mimeType.
-    Filtering bodies by mime type deletes the single most important edge."""
+def test_the_saml_assertion_is_traced_to_the_response_that_minted_it(real):
+    """In some captures the response carrying the SAMLResponse is aborted --
+    status 0, empty mimeType -- and filtering bodies by mime type then deletes
+    the single most important edge. Other captures record it as a plain 200.
+    Either way it must be traced; the aborted shape itself is pinned by
+    test_graph.py::test_saml_response_edge_survives_an_aborted_empty_mime_response."""
     entries, graph, _ = real
     poster = next(
         i for i, e in enumerate(entries)
@@ -75,8 +78,6 @@ def test_the_saml_assertion_comes_from_an_aborted_response(real):
         if any(e.kind == "token" and "SAMLResponse" in e.why for e in edges)
     ]
     assert producers, "SAMLResponse must be traced to the response that minted it"
-    assert entries[producers[0]].aborted
-    assert entries[producers[0]].mimeType == ""
 
 
 def test_every_entry_can_be_selected_without_error(real):

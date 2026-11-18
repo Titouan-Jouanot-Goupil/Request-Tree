@@ -36,9 +36,9 @@ Every floor here was measured, and each one has caught a real regression:
                       textual mime type silently deletes the entire SSO hop.
 
 They are floors rather than exact values because a re-capture of the same
-workflow proved the point: the counts went 356 -> 482 requests and 28 -> 34
-ancestors simply because the operator clicked around more, while every
-structural fact -- the root, the 13 hops, both load-bearing edges -- held. Exact
+workflow proved the point: the counts went 356 -> 482 -> 445 requests and
+28 -> 34 -> 38 ancestors simply because the operator clicked around more, while
+every structural fact -- the root, the 13+ hops, both load-bearing edges -- held. Exact
 counts would have reported four failures and no information.
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ WEEKDAYS = ("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanc
 CASE = CaptureCase(
     id="agenda",
     title="CAS -> Shibboleth SAML2 -> ASP.NET, through to the schedule page",
-    capture="agenda-si-etudiants.har",
+    capture="schedule.har",
     target=Target(
         # Path-exact, not a URL substring: "/Eplug/Agenda/Agenda.asp" also
         # appears inside the query of the aspxtoasp.aspx redirector two requests

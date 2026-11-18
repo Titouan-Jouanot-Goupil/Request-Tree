@@ -526,7 +526,9 @@ RT_BASE_URL=http://127.0.0.1:8080 RT_CAPTURE_DIR=../captures ../.venv/bin/python
 
 | Case | Shape |
 |---|---|
-| `agenda` | CAS → Shibboleth SAML2 → ASP.NET, 13 hops, an HTML schedule page at the end |
+| `agenda` | CAS → Shibboleth SAML2 → ASP.NET, 16 hops, an HTML schedule page at the end (`schedule.har`) |
+| `notes` | the same sign-in, then a second CAS hop to the grades page on another server (`notes.har`) |
+| `moodle-todo` | CAS → SAML2 into Moodle (choosing the right institution), then the to-do list web-service call (`todo.har`) |
 | `river-login` | a single-page app whose login is a JSON POST and whose answer is JSON |
 | `river-session` | two requests linked only by an identifier the browser generated |
 
