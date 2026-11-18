@@ -83,8 +83,22 @@ _NAME = "|".join(sorted(map(re.escape, SECRET_PARAMS), key=len, reverse=True))
 _ASSIGNED = re.compile(
     rf"""(?<![\w-])
          (?P<name>(?:{_NAME})|\w*(?:{"|".join(SECRET_PREFIXES)})\w*)
-         (?P<sep>\s*[=:]\s*"?)
+         (?P<sep>"?\s*[=:]\s*"?)
          (?P<value>[^&;"'\s<>]{{{MIN_LENGTH},}})""",
+    re.I | re.X,
+)
+
+#: Secrets short enough to slip under MIN_LENGTH. Moodle's `sesskey` is ten
+#: characters and is the whole of what its web services check, so it is a
+#: session credential like any cookie.
+SHORT_SECRET_PARAMS = ("sesskey",)
+SHORT_MIN_LENGTH = 6
+
+_SHORT_ASSIGNED = re.compile(
+    rf"""(?<![\w-])
+         (?P<name>{"|".join(map(re.escape, SHORT_SECRET_PARAMS))})
+         (?P<sep>"?\s*[=:]\s*"?)
+         (?P<value>[^&;"'\s<>]{{{SHORT_MIN_LENGTH},}})""",
     re.I | re.X,
 )
 
@@ -213,6 +227,7 @@ class Redactor:
 
         text = _COOKIE_LINE.sub(self._cookie_line, text)
         text = _ASSIGNED.sub(self._assigned, text)
+        text = _SHORT_ASSIGNED.sub(self._assigned, text)
         text = _BARE.sub(self._bare, text)
 
         for token, literal in parked:

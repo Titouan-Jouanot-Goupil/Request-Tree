@@ -54,6 +54,19 @@ of it.
 
 ## How to run
 
+The `Makefile` wraps every command in this section; `make` lists them.
+
+| target | does |
+| --- | --- |
+| `make install` | creates `.venv` with the backend and test dependencies, installs the frontend packages |
+| `make dev` | the whole app in Docker, rebuilt, on <http://localhost:8080> |
+| `make dev-backend` / `make dev-frontend` | the two parts separately, with reload (run each in its own terminal) |
+| `make prod` | creates `.env` from `.env.example` if there is none, then starts the prod stack in the background |
+| `make prod-down` / `make prod-logs` | stop it (captures stay on the volume) / follow its logs |
+| `make test` | pytest and the TypeScript typecheck |
+| `make test-metiers` | the tests métiers against the production image; asks for credentials, always takes its stack down afterwards. `ONLY=notes` runs one case |
+| `make test-metiers-offline` | the same without the live replays: analysis and scripts only, no credentials, no network to the sites |
+
 ### Dev
 
 ```bash
@@ -529,8 +542,7 @@ RT_BASE_URL=http://127.0.0.1:8080 RT_CAPTURE_DIR=../captures ../.venv/bin/python
 | `agenda` | CAS → Shibboleth SAML2 → ASP.NET, 16 hops, an HTML schedule page at the end (`schedule.har`) |
 | `notes` | the same sign-in, then a second CAS hop to the grades page on another server (`notes.har`) |
 | `moodle-todo` | CAS → SAML2 into Moodle (choosing the right institution), then the to-do list web-service call (`todo.har`) |
-| `river-login` | a single-page app whose login is a JSON POST and whose answer is JSON |
-| `river-session` | two requests linked only by an identifier the browser generated |
+| `presences` | CAS straight into a Django portal, to the attendance summary (`presences.har`) |
 
 Adding a case means dropping a `.har` into `captures/` and copying the nearest
 file in `backend/btests/cases/`: the capture, the target, the expected tree and

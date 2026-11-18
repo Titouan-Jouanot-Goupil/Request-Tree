@@ -704,3 +704,29 @@ def test_a_replay_that_made_no_request_is_not_blamed_on_the_live_site():
     assert stages._MISSING_INPUT.findall(own_fault) == []
     # And neither is mistaken for a step having run.
     assert stages._STEP.findall(missing_input + own_fault) == []
+
+
+def test_a_saved_body_is_decoded_in_the_charset_its_server_declared(tmp_path):
+    """The grades page is ISO-8859-1: read as UTF-8, "pédagogique" never matches."""
+    from btests.stages import _read_body
+
+    (tmp_path / "step38.headers").write_text(
+        "HTTP/1.1 302 \r\nLocation: /x\r\n\r\n"
+        "HTTP/1.1 200 \r\nContent-Type: text/html;charset=ISO-8859-1\r\n\r\n"
+    )
+    (tmp_path / "step38.body").write_bytes("<title>Mon dossier pédagogique</title>".encode("latin-1"))
+    assert "pédagogique" in _read_body(tmp_path / "step38")
+
+    (tmp_path / "step39.body").write_bytes("présences".encode())   # no headers: UTF-8
+    assert _read_body(tmp_path / "step39") == "présences"
+
+
+def test_moodle_session_key_never_reaches_the_transcript():
+    """Ten characters: under the length floor that keeps short words readable."""
+    from btests.redact import Redactor
+
+    redact = Redactor()
+    for line in ("  SESSKEY=Z1aWBDjavD", "service.php?sesskey=WQ4IGGANvC&info=x",
+                 '"sesskey":"WQ4IGGANvC"'):
+        out = redact(line)
+        assert "Z1aWBDjavD" not in out and "WQ4IGGANvC" not in out, out

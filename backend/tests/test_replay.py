@@ -1785,6 +1785,14 @@ def test_grab_unescapes_what_each_shape_escapes(load, tmp_path):
                     body='<input type="hidden" name="RelayState" '
                          'value="https://m.test/login.php?a=1&amp;b=2&amp;c=&quot;3&quot;">')
     assert value == 'https://m.test/login.php?a=1&b=2&c="3"'
+    # How Moodle's IdP writes it: lowercase hex, every separator escaped.
+    value, _ = grab(load, tmp_path, "RelayState", "''",
+                    body='<input type="hidden" name="RelayState" value="https&#x3a;&#x2f;&#x2f;'
+                         'm.test&#x2f;auth&#x2f;login.php&#x3f;wants&amp;idp&#x3d;ab12&amp;x&#61;1">')
+    assert value == "https://m.test/auth/login.php?wants&idp=ab12&x=1"
+    # Decoded once: an escaped ampersand stays an ampersand followed by text.
+    value, _ = grab(load, tmp_path, "v", "''", body='<input name="v" value="a&amp;#x3a;b">')
+    assert value == "a&#x3a;b"
     value, _ = grab(load, tmp_path, "back", "''",
                     body='{"back": "https:\\/\\/m.test\\/x"}')
     assert value == "https://m.test/x"

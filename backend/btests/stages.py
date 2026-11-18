@@ -111,6 +111,30 @@ def register_capture_secrets(context, path: Path) -> int:
     return found
 
 
+def _read_body(prefix: Path) -> str:
+    """A saved response body, decoded the way its server said to.
+
+    Not every site is UTF-8: the grades page is ISO-8859-1, and read as UTF-8
+    its own title -- "Mon dossier pédagogique" -- no longer matches itself.
+    """
+    raw = prefix.with_suffix(".body").read_bytes()
+    headers = prefix.with_suffix(".headers")
+    charset = None
+    if headers.exists():
+        # The last Content-Type wins: curl writes every hop's headers.
+        found = re.findall(r"(?im)^content-type:.*?charset=[\"']?([\w.:-]+)",
+                           headers.read_text(errors="replace"))
+        charset = found[-1] if found else None
+    for encoding in (charset, "utf-8"):
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def resolve_target(entries: list[dict], target) -> int:
     """Index of the request a case points at, by exact path (minus any
     `;jsessionid=`), narrowed by method, status and query text when given."""
@@ -540,11 +564,7 @@ def replay(context, case: CaptureCase) -> None:
         saved = match.group(1)
         final = Path(saved) / f"step{expected_steps:02d}"
         code = (final.with_suffix(".code").read_text().strip() if final.with_suffix(".code").exists() else "")
-        body = (
-            final.with_suffix(".body").read_text(errors="replace")
-            if final.with_suffix(".body").exists()
-            else ""
-        )
+        body = _read_body(final) if final.with_suffix(".body").exists() else ""
 
         report.note()
         report.check(

@@ -30,14 +30,13 @@ is not on this machine.
    | `schedule.har` | `agenda` | sign-in, then the week's schedule on si-etudiants |
    | `notes.har` | `notes` | sign-in, then the grades page (`MesNotes`) on tomcatprod9 |
    | `todo.har` | `moodle-todo` | sign-in to Moodle, then the dashboard's to-do list |
-   | `agenda-river.h.minet.net.har` | `river-login`, `river-session` | river's timetable |
+   | `presences.har` | `presences` | sign-in, then the attendance summary on de.telecom-sudparis.eu |
 3. Copy the closest existing case in `backend/btests/cases/` to a new
    `cases/<nn>_<name>.py` and fill in the measured numbers. `10_agenda.py` is
    the one to copy for a page reached through a redirect chain;
    `30_moodle_todo.py` for an API call that shares its path with others
    (`Target(query=...)` tells them apart);
-   `20_river_login.py` for a JSON API; `21_river_session.py` for a flow whose
-   requests are linked by a value the page generated itself. The comments in
+   `40_presences.py` for a short CAS sign-in into an ordinary web app. The comments in
    each say where every number comes from and how to obtain it for a new
    capture:
 

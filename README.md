@@ -18,6 +18,9 @@ care about. The chain exports as a `.har` or as a runnable curl script.
 
 ## How to run
 
+Every command below is also a `make` target — run `make` to list them:
+`make dev`, `make prod`, `make test`, `make test-metiers` (`ONLY=notes` for one case).
+
 ### Dev
 
 ```bash

@@ -642,7 +642,7 @@ _GRAB = r'''
 #
 # where the value only exists once the browser runs the script.
 grab() {
-  local prefix="$1" name="$2" fallback="$3" override="${4:-}" value="" named=0
+  local prefix="$1" name="$2" fallback="$3" override="${4:-}" value="" named=0 rest code
   for file in "${prefix}.headers" "${prefix}.body"; do
     [ -s "$file" ] || continue
     grep -qE -- "[?&]${name}=[^&\"'[:space:]]|name=[\"']${name}[\"'][^>]*value=[\"']|value=[\"'][^\"']*[\"'][^>]*name=[\"']${name}[\"']|(^|[^A-Za-z0-9_])[\"']?${name}[\"']?[[:space:]]*:=?[[:space:]]*[\"']?[A-Za-z0-9+/_-]|(^|[^A-Za-z0-9_])${name}[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9_.-]" \
@@ -661,9 +661,20 @@ grab() {
     value=$(sed -n "s/.*name=[\"']${name}[\"'][^>]*value=[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     [ -n "$value" ] || value=$(sed -n "s/.*value=[\"']\([^\"']*\)[\"'][^>]*name=[\"']${name}[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
     if [ -n "$value" ]; then
-      value=$(printf '%s' "$value" | sed -e 's/&quot;/"/g' -e "s/&#39;/'/g" -e "s/&#x27;/'/g" \
-        -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's#&\#x2F;#/#g' -e 's#&\#47;#/#g' \
-        -e 's/&#x3D;/=/g' -e 's/&#61;/=/g' -e 's/&amp;/\&/g')
+      # Numeric entities, any of them and either case of hex: a Shibboleth IdP
+      # writes a RelayState as `https&#x3a;&#x2f;&#x2f;...`. Left to right, once,
+      # so an escaped ampersand is not decoded twice.
+      rest="$value" value=""
+      while [[ "$rest" =~ \&#([xX][0-9A-Fa-f]{1,6}|[0-9]{1,7})\; ]]; do
+        value+="${rest%%"${BASH_REMATCH[0]}"*}"
+        code="${BASH_REMATCH[1]}"
+        case "$code" in [xX]*) code=$((16#${code:1})) ;; *) code=$((10#$code)) ;; esac
+        value+="$(printf "\\U$(printf '%08x' "$code")")"
+        rest="${rest#*"${BASH_REMATCH[0]}"}"
+      done
+      value+="$rest"
+      value=$(printf '%s' "$value" | sed -e 's/&quot;/"/g' -e "s/&apos;/'/g" \
+        -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
       break
     fi
     value=$(sed -n "s/.*[\"']${name}[\"'][[:space:]]*:[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$file" 2>/dev/null | head -1 || true)
