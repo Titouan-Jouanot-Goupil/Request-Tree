@@ -104,7 +104,7 @@ docker compose -f compose.yml -f compose.prod.yml up -d --build
 docker compose -f compose.yml -f compose.prod.yml exec request-tree python -m app.admin_cli create alice
 ```
 
-`compose.prod.yml` only adds `restart: unless-stopped`. Edit `.env` to change the
+`compose.prod.yml` only adds `restart: always`. Edit `.env` to change the
 port, the upload limit or the sub-path; see [Environment variables](#environment-variables).
 
 ### Test
@@ -240,8 +240,9 @@ half-working, so a mismatched proxy fails loudly.
 ## Docker Swarm
 
 `compose.yml` is swarm-safe: no `container_name`, no `depends_on`, no bind
-mounts. Swarm restarts the service through its `deploy.restart_policy`; plain
-compose ignores that, which is what the `restart:` in `compose.prod.yml` is for.
+mounts. Swarm restarts the service through its `deploy.restart_policy`, and so does
+recent Docker Compose. `compose.prod.yml` repeats it as `restart: always` for older
+Compose versions that ignore `deploy:`; the two must agree, or Compose warns.
 Build first — `docker stack deploy` ignores `build:` and uses `image:`:
 
 ```bash

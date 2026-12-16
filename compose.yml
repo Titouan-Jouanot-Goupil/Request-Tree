@@ -7,8 +7,9 @@
 # Swarm notes: `build:` is ignored by `docker stack deploy`, which uses `image:`,
 # so build (and push to a registry for multi-node) first. There is deliberately
 # no container_name, no depends_on and no bind mount -- none of those work in
-# swarm. Swarm restarts through `deploy.restart_policy` below; plain compose
-# ignores that and restarts through the `restart:` that compose.prod.yml adds.
+# swarm. Swarm and recent compose restart through `deploy.restart_policy` below;
+# compose.prod.yml repeats it as `restart:` for compose versions that ignore it.
+# Keep the two in agreement, or compose warns.
 services:
   request-tree:
     # `target` is pinned because the Dockerfile has a third stage after this one

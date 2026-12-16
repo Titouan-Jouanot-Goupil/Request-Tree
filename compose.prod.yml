@@ -2,8 +2,9 @@
 #
 #   docker compose -f compose.yml -f compose.prod.yml up -d --build
 #
-# It only adds `restart:`, which compose honours and swarm ignores (swarm uses
-# `deploy.restart_policy` from compose.yml instead).
+# It only adds `restart:`, for compose versions that ignore `deploy:`. Recent
+# compose reads both and warns when they disagree, so this must say the same as
+# `deploy.restart_policy` in compose.yml (condition: any = always).
 services:
   request-tree:
-      restart: unless-stopped
+    restart: always
