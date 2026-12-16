@@ -13,6 +13,12 @@
 # and a read-only root filesystem are all fine for a one-shot local run.
 name: request-tree-test
 
+# The throwaway admin the suite signs in as. It only ever exists on the test
+# server's tmpfs, which is never published on a host port, and dies with it.
+x-test-admin: &test-admin
+  RT_ADMIN_USER: btest
+  RT_ADMIN_PASSWORD: btest-throwaway-password
+
 services:
   # The image that is about to ship, unmodified. Not published on a host port:
   # the runner reaches it over the compose network, so this can run alongside a
@@ -23,8 +29,16 @@ services:
       target: runtime
     image: request-tree:latest
     environment:
+      <<: *test-admin
       MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-256}"
       SESSION_RETENTION_DAYS: "0"
+    # The production image, plus one step: make the admin before serving.
+    command:
+      - sh
+      - -c
+      - >-
+        printf '%s\n' "$$RT_ADMIN_PASSWORD" | python -m app.admin_cli create "$$RT_ADMIN_USER" --password-stdin
+        && exec uvicorn app.main:app --host 0.0.0.0 --port 8080
     # Captures uploaded during a test are session data, not fixtures. On a tmpfs
     # they cannot reach the production `sessions` volume and they are gone the
     # moment the container stops -- "used here and forgotten afterwards" has to
@@ -41,6 +55,7 @@ services:
       app:
         condition: service_healthy
     environment:
+      <<: *test-admin
       RT_BASE_URL: "http://app:8080"
       RT_CAPTURE_DIR: "/captures"
       # Seconds a single replay script may take. The real SSO chain is ~28

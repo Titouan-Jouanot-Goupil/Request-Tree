@@ -10,7 +10,7 @@ ONLY    ?=
 
 .DEFAULT_GOAL := help
 .PHONY: help install dev dev-backend dev-frontend prod prod-down prod-logs \
-        test test-backend test-frontend test-metiers test-metiers-offline
+        admin admin-list test test-backend test-frontend test-metiers test-metiers-offline
 
 help: ## list the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-22s %s\n", $$1, $$2}'
@@ -42,6 +42,15 @@ prod-down: ## stop prod; captures stay on the sessions volume
 
 prod-logs: ## follow the prod logs
 	$(PROD) logs -f
+
+# Only admins can sign in, and this is the only way to make one. The password is
+# asked at the terminal. Other actions: passwd <name>, delete <name>.
+admin: ## create an admin in the running prod container: make admin NAME=alice
+	@test -n "$(NAME)" || { echo "usage: make admin NAME=<username>"; exit 2; }
+	$(PROD) exec request-tree python -m app.admin_cli create $(NAME)
+
+admin-list: ## list the admins
+	$(PROD) exec request-tree python -m app.admin_cli list
 
 # ---------------------------------------------------------------- tests
 

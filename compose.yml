@@ -31,6 +31,8 @@ services:
       TOKEN_LOOKBACK: "${TOKEN_LOOKBACK:-500}"
       MAX_BODY_SCAN: "${MAX_BODY_SCAN:-4000000}"
       MAX_POST_TEXT: "${MAX_POST_TEXT:-262144}"
+      AUTH_SESSION_HOURS: "${AUTH_SESSION_HOURS:-12}"
+      AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-false}"
     deploy:
       replicas: 1
       restart_policy:

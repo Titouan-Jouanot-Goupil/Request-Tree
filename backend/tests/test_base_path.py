@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import sign_in
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
@@ -42,7 +44,9 @@ def served(tmp_path, monkeypatch):
         importlib.reload(store)
         importlib.reload(main)
         store._cache.clear()
-        return TestClient(main.app)
+        client = TestClient(main.app)
+        sign_in(client, config.BASE_PATH)
+        return client
 
     yield _serve
     # leave the modules as the rest of the suite expects them

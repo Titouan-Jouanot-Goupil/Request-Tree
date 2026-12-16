@@ -184,6 +184,17 @@ def run(settings: dict) -> int:
     report.write(f" server build {health.get('build')}  selfTestOk={health.get('selfTestOk')}")
     report.write("")
 
+    # Only admins can use the app. compose.test.yml makes a throwaway one on the
+    # test server's tmpfs; against any other server, set RT_ADMIN_USER/PASSWORD.
+    try:
+        client.login(settings["admin_user"], settings["admin_password"])
+    except Exception as error:
+        report.check(FAIL, "could not sign in to the server under test", str(error))
+        report.write("")
+        report.write(" Set RT_ADMIN_USER and RT_ADMIN_PASSWORD to an admin of that server")
+        report.write(" (python -m app.admin_cli create <name> inside its container).")
+        return EXTERNAL_FAILURE
+
     found = discover(settings.get("only"))
     if not found:
         report.check(FAIL, "no cases to run", f"--only {settings.get('only')}")
@@ -273,6 +284,8 @@ def settings_from_env(**overrides) -> dict:
         "capture_dir": os.environ.get("RT_CAPTURE_DIR", "captures"),
         "timeout": float(os.environ.get("RT_TIMEOUT", "300")),
         "wait": float(os.environ.get("RT_WAIT", "60")),
+        "admin_user": os.environ.get("RT_ADMIN_USER", ""),
+        "admin_password": os.environ.get("RT_ADMIN_PASSWORD", ""),
         "allow_prompt": True,
         "colour": None,
         "only": None,

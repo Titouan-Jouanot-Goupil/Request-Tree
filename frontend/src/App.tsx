@@ -14,7 +14,13 @@ import UploadDropzone from "./components/UploadDropzone";
 
 type Tab = "tree" | "chain" | "inspector";
 
-export default function App() {
+interface Props {
+  /** The signed-in admin. */
+  user: string;
+  onSignOut: () => void;
+}
+
+export default function App({ user, onSignOut }: Props) {
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [target, setTarget] = useState<number | null>(null);
@@ -270,6 +276,9 @@ export default function App() {
           <button onClick={() => setGuide("capturing")}>Guide</button>
           <div className="spacer" />
           {build && <div className="meta">build {build}</div>}
+          <button onClick={onSignOut} title={`Signed in as ${user}`}>
+            Sign out
+          </button>
         </header>
         {error && <div className="banner error">{error}</div>}
         <UploadDropzone
@@ -318,6 +327,9 @@ export default function App() {
             </span>
           )}
         </div>
+        <button onClick={onSignOut} title={`Signed in as ${user}`}>
+          Sign out
+        </button>
       </header>
 
       {stale && (

@@ -77,3 +77,20 @@ def find():
         return matches[-1]
 
     return _find
+
+
+#: Throwaway account the API tests sign in with. Only ever written to a temp
+#: data directory.
+TEST_ADMIN = ("tester", "test-password-123")
+
+
+def sign_in(client, prefix: str = "") -> None:
+    """Make an admin in the current DATA_DIR and sign ``client`` in as them."""
+    from app import auth
+
+    auth.set_admin(*TEST_ADMIN)
+    response = client.post(
+        f"{prefix}/api/auth/login",
+        json={"username": TEST_ADMIN[0], "password": TEST_ADMIN[1]},
+    )
+    assert response.status_code == 200, response.text

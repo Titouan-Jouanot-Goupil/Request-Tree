@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import sign_in
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
@@ -20,6 +22,7 @@ def client(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     with TestClient(main.app) as c:
+        sign_in(c)
         yield c
 
 

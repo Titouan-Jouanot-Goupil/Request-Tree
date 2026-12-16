@@ -10,7 +10,9 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -20,11 +22,19 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from . import har, replay, search, selftest, store
+from . import auth, har, replay, search, selftest, store
 from . import config as config_module
-from .config import BASE_PATH, BUILD_ID, DATA_DIR, MAX_UPLOAD_MB, STATIC_DIR
+from .config import (
+    AUTH_COOKIE_SECURE,
+    AUTH_SESSION_HOURS,
+    BASE_PATH,
+    BUILD_ID,
+    DATA_DIR,
+    MAX_UPLOAD_MB,
+    STATIC_DIR,
+)
 from .graph import build_view
-from .models import HealthReport, SessionDetail, SessionMeta
+from .models import HealthReport, LoginRequest, SessionDetail, SessionMeta
 
 log = logging.getLogger("request-tree")
 
@@ -51,11 +61,17 @@ async def lifespan(_: FastAPI):
 #: app at the end of this module, so every route answers under the prefix.
 api = FastAPI(
     title="request-tree",
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
+    # Served below behind the admin check instead.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
     lifespan=None if BASE_PATH else lifespan,
 )
 app = api
+
+#: Every route but sign-in, health and the static shell carries this. Only
+#: admins can use the app; see app/auth.py.
+ADMIN = [Depends(auth.require_admin)]
 
 
 # ------------------------------------------------------------------------ API
@@ -73,7 +89,7 @@ def health() -> HealthReport:
     )
 
 
-@app.get("/api/diagnostics")
+@app.get("/api/diagnostics", dependencies=ADMIN)
 def diagnostics(target: int | None = None) -> dict:
     """Everything needed to compare two instances that disagree.
 
@@ -149,12 +165,12 @@ def diagnostics(target: int | None = None) -> dict:
     }
 
 
-@app.get("/api/sessions", response_model=list[SessionMeta])
+@app.get("/api/sessions", response_model=list[SessionMeta], dependencies=ADMIN)
 def sessions() -> list[dict]:
     return store.list_sessions()
 
 
-@app.post("/api/sessions", response_model=SessionMeta, status_code=201)
+@app.post("/api/sessions", response_model=SessionMeta, status_code=201, dependencies=ADMIN)
 async def upload(file: UploadFile = File(...)) -> dict:
     limit = MAX_UPLOAD_MB * 1024 * 1024
     chunks: list[bytes] = []
@@ -172,7 +188,7 @@ async def upload(file: UploadFile = File(...)) -> dict:
         raise HTTPException(400, f"could not read HAR: {exc}") from exc
 
 
-@app.get("/api/sessions/{session_id}", response_model=SessionDetail)
+@app.get("/api/sessions/{session_id}", response_model=SessionDetail, dependencies=ADMIN)
 def session_detail(session_id: str) -> dict:
     try:
         meta = store.meta(session_id)
@@ -194,7 +210,7 @@ def session_detail(session_id: str) -> dict:
     return {"meta": meta, "entries": slim}
 
 
-@app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response)
+@app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response, dependencies=ADMIN)
 def session_delete(session_id: str) -> Response:
     try:
         store.delete(session_id)
@@ -203,7 +219,7 @@ def session_delete(session_id: str) -> Response:
     return Response(status_code=204)
 
 
-@app.get("/api/sessions/{session_id}/entries/{entry_id}")
+@app.get("/api/sessions/{session_id}/entries/{entry_id}", dependencies=ADMIN)
 def entry_detail(session_id: str, entry_id: int) -> dict:
     try:
         entries = store.entries(session_id)
@@ -229,7 +245,7 @@ def entry_detail(session_id: str, entry_id: int) -> dict:
     return detail
 
 
-@app.get("/api/sessions/{session_id}/graph")
+@app.get("/api/sessions/{session_id}/graph", dependencies=ADMIN)
 def session_graph(
     session_id: str,
     target: int = Query(..., ge=0),
@@ -245,7 +261,7 @@ def session_graph(
     return build_view(graph, target, mandatory_only=mandatoryOnly, include_static=includeStatic)
 
 
-@app.get("/api/sessions/{session_id}/search")
+@app.get("/api/sessions/{session_id}/search", dependencies=ADMIN)
 def session_search(session_id: str, q: str = "") -> dict:
     """Entry ids matching a field-aware query. See app/search.py for the fields."""
     try:
@@ -263,13 +279,13 @@ def session_search(session_id: str, q: str = "") -> dict:
     }
 
 
-@app.get("/api/search/fields")
+@app.get("/api/search/fields", dependencies=ADMIN)
 def search_fields() -> dict:
     """The queryable fields, so the UI can document itself."""
     return {"fields": [{"name": n, "help": h} for n, h in search.FIELDS.items()]}
 
 
-@app.get("/api/sessions/{session_id}/subtree.har")
+@app.get("/api/sessions/{session_id}/subtree.har", dependencies=ADMIN)
 def session_subtree_har(
     session_id: str,
     target: int = Query(..., ge=0),
@@ -311,7 +327,7 @@ def session_subtree_har(
     )
 
 
-@app.get("/api/sessions/{session_id}/path.sh", response_class=PlainTextResponse)
+@app.get("/api/sessions/{session_id}/path.sh", response_class=PlainTextResponse, dependencies=ADMIN)
 def session_path_script(session_id: str, target: int = Query(..., ge=0)) -> str:
     try:
         graph = store.load_graph(session_id)
@@ -324,6 +340,53 @@ def session_path_script(session_id: str, target: int = Query(..., ge=0)) -> str:
     # tokens a step needs are actually produced by a step the script performs.
     steps = sorted(graph.required_set(spine))
     return replay.as_curl_script(graph, steps, target, chain=spine)
+
+
+# ----------------------------------------------------------------------- auth
+
+
+def _cookie_path() -> str:
+    return f"{BASE_PATH}/" if BASE_PATH else "/"
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest, response: Response) -> dict:
+    """Admins only. There is no sign-up: accounts are made with app.admin_cli."""
+    if not auth.check_password(body.username, body.password):
+        log.warning("failed sign-in for %r", body.username[:64])
+        raise HTTPException(401, "wrong username or password")
+    response.set_cookie(
+        auth.COOKIE,
+        auth.issue(body.username),
+        max_age=AUTH_SESSION_HOURS * 3600,
+        path=_cookie_path(),
+        httponly=True,
+        secure=AUTH_COOKIE_SECURE,
+        samesite="strict",
+    )
+    return {"username": body.username}
+
+
+@app.post("/api/auth/logout", status_code=204, response_class=Response)
+def logout() -> Response:
+    response = Response(status_code=204)
+    response.delete_cookie(auth.COOKIE, path=_cookie_path())
+    return response
+
+
+@app.get("/api/auth/me")
+def me(username: str = Depends(auth.require_admin)) -> dict:
+    return {"username": username}
+
+
+@app.get("/api/openapi.json", include_in_schema=False, dependencies=ADMIN)
+def openapi() -> dict:
+    return get_openapi(title=api.title, version=api.version, routes=api.routes)
+
+
+@app.get("/api/docs", include_in_schema=False, dependencies=ADMIN)
+def docs() -> HTMLResponse:
+    return get_swagger_ui_html(openapi_url=f"{BASE_PATH}/api/openapi.json", title=api.title)
 
 
 # ------------------------------------------------------------- static frontend

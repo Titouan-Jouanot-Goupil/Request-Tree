@@ -41,3 +41,8 @@ class HealthReport(BaseModel):
     #: when it is running code older than it should be. See app/selftest.py.
     selfTestOk: bool = True
     failedChecks: list[str] = []
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str

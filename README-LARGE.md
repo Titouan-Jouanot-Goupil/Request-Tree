@@ -27,6 +27,7 @@ fresh tickets and tokens.
 
 - [Technologies](#technologies)
 - [How to run](#how-to-run)
+- [Admins and sign-in](#admins-and-sign-in)
 - [Environment variables](#environment-variables)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [Docker Swarm](#docker-swarm)
@@ -63,6 +64,7 @@ The `Makefile` wraps every command in this section; `make` lists them.
 | `make dev-backend` / `make dev-frontend` | the two parts separately, with reload (run each in its own terminal) |
 | `make prod` | creates `.env` from `.env.example` if there is none, then starts the prod stack in the background |
 | `make prod-down` / `make prod-logs` | stop it (captures stay on the volume) / follow its logs |
+| `make admin NAME=alice` / `make admin-list` | create an admin in the running prod container (asks for the password) / list the admins |
 | `make test` | pytest and the TypeScript typecheck |
 | `make test-metiers` | the tests métiers against the production image; asks for credentials, always takes its stack down afterwards. `ONLY=notes` runs one case |
 | `make test-metiers-offline` | the same without the live replays: analysis and scripts only, no credentials, no network to the sites |
@@ -73,7 +75,11 @@ The `Makefile` wraps every command in this section; `make` lists them.
 docker compose up --build
 ```
 
-Then open <http://localhost:8080> and drop in a `.har`.
+Create an admin, then open <http://localhost:8080>, sign in and drop in a `.har`:
+
+```bash
+docker compose exec request-tree python -m app.admin_cli create alice
+```
 
 Or run the two parts separately, with Vite proxying `/api` to the backend:
 
@@ -86,11 +92,16 @@ cd backend && ../.venv/bin/python -m uvicorn app.main:app --reload --port 8080
 cd frontend && npm install && npm run dev
 ```
 
+Outside Docker, `DATA_DIR` defaults to `/data`; point it at a writable folder for
+both the server and the admin command, e.g.
+`DATA_DIR=../tmp/data ../.venv/bin/python -m app.admin_cli create alice`.
+
 ### Prod
 
 ```bash
 cp .env.example .env
 docker compose -f compose.yml -f compose.prod.yml up -d --build
+docker compose -f compose.yml -f compose.prod.yml exec request-tree python -m app.admin_cli create alice
 ```
 
 `compose.prod.yml` only adds `restart: unless-stopped`. Edit `.env` to change the
@@ -114,6 +125,48 @@ Nothing is rebuilt, nothing restarts, and the page does not reload. Captures sta
 listed across restarts and redeploys because they live on the volume. You only
 rebuild when the source code changes.
 
+## Admins and sign-in
+
+Nobody can use the app without signing in, and only admins can sign in. There
+is no sign-up page and no HTTP route that creates an account: admins are made
+from the command line inside the running container, which writes to the same
+`sessions` volume the server reads. The password is asked at the terminal, so it
+never lands in the command line or the shell history.
+
+```bash
+docker compose exec request-tree python -m app.admin_cli create alice   # new admin
+docker compose exec request-tree python -m app.admin_cli passwd alice   # change a password
+docker compose exec request-tree python -m app.admin_cli delete alice   # remove; signs them out everywhere
+docker compose exec request-tree python -m app.admin_cli list
+```
+
+With the prod override add `-f compose.yml -f compose.prod.yml` after
+`docker compose`, or use `make admin NAME=alice`. In a swarm, `docker compose exec`
+does not reach the service; exec into its container instead:
+
+```bash
+docker exec -it $(docker ps -qf name=request-tree_request-tree) python -m app.admin_cli create alice
+```
+
+For scripts, `--password-stdin` reads the password from stdin instead of asking.
+Passwords are at least 10 characters.
+
+How it works:
+
+- `/data/admins.json` holds each admin's username and scrypt hash (file mode 600);
+  no password is stored.
+- Signing in sets an HttpOnly, `SameSite=Strict` cookie signed with
+  `/data/.secret_key`, created on first use. Deleting that file signs everyone out.
+- Every request re-checks that the user is still an admin, so `delete` takes
+  effect immediately.
+- Everything under `/api/` needs the cookie, including `/api/diagnostics` and the
+  OpenAPI docs at `/api/docs`, except `/api/health` (used by the container
+  healthcheck) and the sign-in route. The page itself loads without it, but shows
+  only the sign-in form.
+- A wrong username and a wrong password get the same answer and take the same
+  time, so the form does not reveal which admins exist. Failed attempts are
+  logged with the username tried. There is no lockout after repeated failures.
+
 ## Environment variables
 
 Copy `.env.example` to `.env`. Everything is read at container start, so a change
@@ -130,6 +183,8 @@ needs a restart, never a rebuild.
 | `TOKEN_LOOKBACK` | `500` | How many requests back to search for the response that produced a value. |
 | `MAX_BODY_SCAN` | `4000000` | Largest response body scanned for token provenance, in bytes. |
 | `MAX_POST_TEXT` | `262144` | Largest request body kept verbatim, in bytes. |
+| `AUTH_SESSION_HOURS` | `12` | How long an admin stays signed in. |
+| `AUTH_COOKIE_SECURE` | `false` | `true` when the site is served over HTTPS: the browser then never sends the sign-in cookie over plain http. Leave `false` for `http://localhost`, or signing in silently fails. |
 | `RT_TIMEOUT` | `300` | Seconds a single replay may take in the tests métiers. `compose.test.yml` only. |
 
 Read by the image but not meant to be set in `.env`: `DATA_DIR` (`/data`, where
@@ -291,6 +346,9 @@ row itself and the windowing maths has to agree with the CSS.
 Every instance analyses a tiny capture it carries internally, on startup and on
 `/api/health`, and reports whether the answers match what current code gives. A
 stale image fails that check, says so in a red banner, and logs an error.
+`/api/health` needs no sign-in; `/api/diagnostics` does, so call it from the
+browser while signed in (open the address in a tab), or pass the `rt_session`
+cookie to curl.
 
 ```bash
 curl -s localhost:8080/api/health
@@ -507,7 +565,10 @@ docker compose -f compose.test.yml down -v
 ```
 
 The server is `request-tree:latest` unmodified; the runner is a third Dockerfile
-stage built `FROM` it, adding only curl and the harness. Production never runs
+stage built `FROM` it, adding only curl and the harness. The only difference in how
+the server starts: it first creates a throwaway admin (`btest`, set in
+`compose.test.yml`) on its tmpfs, and the runner signs in as it. That admin never
+reaches the production volume and is gone when the stack goes down. Production never runs
 these. Captures go in `captures/` (see the README there); a case whose capture is
 absent skips.
 
@@ -539,8 +600,11 @@ Offline, against a server you started yourself:
 
 ```bash
 cd backend && ../.venv/bin/python -m btests --list
-RT_BASE_URL=http://127.0.0.1:8080 RT_CAPTURE_DIR=../captures ../.venv/bin/python -m btests --only agenda --no-credentials
+RT_ADMIN_USER=alice RT_ADMIN_PASSWORD=... RT_BASE_URL=http://127.0.0.1:8080 RT_CAPTURE_DIR=../captures ../.venv/bin/python -m btests --only agenda --no-credentials
 ```
+
+`RT_ADMIN_USER` and `RT_ADMIN_PASSWORD` name an admin of that server; without them
+the run stops at the sign-in with exit code 2.
 
 | Case | Shape |
 |---|---|
@@ -567,6 +631,8 @@ backend/app/
   replay.py        export a chain as a curl script or a .har
   selftest.py      the self-check behind /api/health
   config.py        environment variables
+  auth.py          admin accounts and the sign-in cookie
+  admin_cli.py     create, passwd, delete, list admins (the only way to make one)
   analyze_cli.py   command-line analysis
   main.py          FastAPI app; serves the API and the built frontend
 backend/btests/    tests métiers harness
@@ -576,7 +642,9 @@ backend/btests/    tests métiers harness
 backend/tests/     unit tests and synthetic fixtures
 captures/          real captures (gitignored)
 frontend/src/
+  Gate.tsx                      shows the sign-in form until an admin is signed in
   App.tsx                       shell, selection history, phone pane switcher
+  components/SignIn.tsx         the sign-in form
   useMedia.ts                   the phone breakpoint, for behaviour that depends on it
   components/Timeline.tsx       waterfall, windowed for large captures
   components/RequestTree.tsx    the DAG, via React Flow
@@ -590,6 +658,15 @@ compose.test.yml   tests métiers: the production image plus the runner
 ```
 
 ## Troubleshooting
+
+**Signing in says nothing went wrong but the form comes back.** The cookie was
+refused: `AUTH_COOKIE_SECURE=true` on a site served over plain http. Set it to
+`false`, or serve the site over HTTPS.
+
+**`wrong username or password` for every account.** Check the admin exists in
+*this* container's volume: `docker compose exec request-tree python -m app.admin_cli list`.
+An admin created with `docker compose run` lands in a throwaway container, not in
+the running one; use `exec`.
 
 **`413 Request Entity Too Large` on upload.** That wording comes from nginx: raise
 `client_max_body_size` in your proxy to match `MAX_UPLOAD_MB`. The app's own

@@ -477,8 +477,12 @@ def context(tmp_path, monkeypatch):
 
     redact = Redactor()
     report = Report(redact, stream=open(os.devnull, "w"), colour=False)
+    from conftest import sign_in
+
+    inner = TestClient(app.main.app)
+    sign_in(inner)
     made = runner.Context(
-        Adapter(TestClient(app.main.app)),
+        Adapter(inner),
         report,
         redact,
         {

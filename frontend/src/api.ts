@@ -18,7 +18,12 @@ export function url(path: string): string {
   return `${BASE}${path}`;
 }
 
+/** Fired whenever the server says the sign-in is gone (expired, signed out
+ *  elsewhere, admin deleted), so the app can go back to the sign-in screen. */
+export const SIGNED_OUT = "request-tree:signed-out";
+
 async function json<T>(response: Response): Promise<T> {
+  if (response.status === 401) window.dispatchEvent(new Event(SIGNED_OUT));
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
     try {
@@ -33,6 +38,27 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 export const api = {
+  /** The signed-in admin, or null when nobody is. */
+  me: () =>
+    fetch(url("/api/auth/me"), { cache: "no-store" }).then((r) =>
+      r.ok ? (r.json() as Promise<{ username: string }>) : null,
+    ),
+
+  login: (username: string, password: string) =>
+    fetch(url("/api/auth/login"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    }).then(async (r) => {
+      if (!r.ok) {
+        const body = await r.json().catch(() => null);
+        throw new Error(body?.detail ? String(body.detail) : `${r.status} ${r.statusText}`);
+      }
+      return r.json() as Promise<{ username: string }>;
+    }),
+
+  logout: () => fetch(url("/api/auth/logout"), { method: "POST" }).then(() => undefined),
+
   health: () => fetch(url("/api/health"), { cache: "no-store" }).then(json<Health>),
 
   listSessions: () => fetch(url("/api/sessions")).then(json<SessionMeta[]>),
@@ -50,6 +76,7 @@ export const api = {
       };
       const megabytes = (file.size / 1048576).toFixed(1);
       request.onload = () => {
+        if (request.status === 401) window.dispatchEvent(new Event(SIGNED_OUT));
         if (request.status === 201) {
           resolve(JSON.parse(request.responseText));
           return;
@@ -92,6 +119,7 @@ export const api = {
 
   deleteSession: (id: string) =>
     fetch(url(`/api/sessions/${id}`), { method: "DELETE" }).then((r) => {
+      if (r.status === 401) window.dispatchEvent(new Event(SIGNED_OUT));
       if (!r.ok && r.status !== 404) throw new Error("could not delete session");
     }),
 

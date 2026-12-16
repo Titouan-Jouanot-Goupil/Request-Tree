@@ -7,6 +7,7 @@ which is the one thing this suite exists to avoid.
 """
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import mimetypes
 import time
@@ -39,6 +40,10 @@ class Client:
     def __init__(self, base_url: str, timeout: float = 120.0):
         self.base = base_url.rstrip("/")
         self.timeout = timeout
+        # Holds the sign-in cookie, in memory only, for this run.
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
 
     # -- transport -------------------------------------------------------
 
@@ -58,7 +63,7 @@ class Client:
             request.add_header("Content-Type", content_type)
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as answer:
+            with self._opener.open(request, timeout=timeout or self.timeout) as answer:
                 response = Response(
                     answer.status, answer.read(), dict(answer.headers), time.monotonic() - started
                 )
@@ -97,6 +102,15 @@ class Client:
         raise RuntimeError(f"{self.base} never became ready: {last}")
 
     # -- the API ---------------------------------------------------------
+
+    def login(self, username: str, password: str) -> Response:
+        """Sign in as an admin. Every route but health needs it."""
+        return self.request(
+            "POST",
+            "/api/auth/login",
+            body=json.dumps({"username": username, "password": password}).encode(),
+            content_type="application/json",
+        )
 
     def health(self) -> Response:
         return self.get("/api/health")

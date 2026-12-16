@@ -53,6 +53,12 @@ MAX_POST_TEXT = _int("MAX_POST_TEXT", 262_144)
 # 0 disables the retention sweep.
 SESSION_RETENTION_DAYS = _int("SESSION_RETENTION_DAYS", 30)
 
+# How long an admin stays signed in.
+AUTH_SESSION_HOURS = _int("AUTH_SESSION_HOURS", 12)
+# Send the sign-in cookie over HTTPS only. Turn on when the reverse proxy in
+# front serves HTTPS; leave off for plain http://localhost.
+AUTH_COOKIE_SECURE = os.environ.get("AUTH_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def build_id() -> str:
     """A short fingerprint of the code actually running.
